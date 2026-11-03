@@ -152,16 +152,24 @@ def product_compare():
         console.print(f"[red]❌ Error: {str(e)}[/red]")
 
 
-def product_sync(dry_run: bool, update_existing: bool):
+def product_sync(dry_run: bool, update_existing: bool, price_stock_only: bool = False):
     """Run product sync, asking for confirmation when making real changes."""
-    action = "preview (dry run)" if dry_run else ("sync with updates" if update_existing else "sync (create new only)")
+    if price_stock_only:
+        action = "price + stock preview (dry run)" if dry_run else "price + stock only sync"
+    else:
+        action = "preview (dry run)" if dry_run else ("sync with updates" if update_existing else "sync (create new only)")
     console.print(f"[cyan]You are about to run a product {action}.[/cyan]")
-    console.print("[dim]This will also ensure categories are synced first so products map correctly.[/dim]")
+    if not price_stock_only:
+        console.print("[dim]This will also ensure categories are synced first so products map correctly.[/dim]")
+    else:
+        console.print("[dim]Only prices and stock of existing products will be updated - nothing else is touched.[/dim]")
     if not dry_run and not confirm_action("This will modify the destination site. Continue?"):
         console.print("[yellow]Cancelled.[/yellow]")
         return
     try:
-        ProductSync().sync_products(dry_run=dry_run, update_existing=update_existing)
+        ProductSync().sync_products(
+            dry_run=dry_run, update_existing=update_existing, price_stock_only=price_stock_only
+        )
     except Exception as e:
         console.print(f"[red]❌ Error: {str(e)}[/red]")
 
@@ -173,6 +181,7 @@ def product_menu():
         ("Preview Sync (Dry Run)", lambda: product_sync(dry_run=True, update_existing=False)),
         ("Sync Products (Create New)", lambda: product_sync(dry_run=False, update_existing=False)),
         ("Sync Products (Create + Update Existing)", lambda: product_sync(dry_run=False, update_existing=True)),
+        ("Sync Prices + Stock Only", lambda: product_sync(dry_run=False, update_existing=True, price_stock_only=True)),
     ])
 
 

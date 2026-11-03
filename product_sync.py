@@ -2,10 +2,10 @@
 Product synchronization logic for moving products between WooCommerce sites.
 """
 import json
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 from rich.console import Console
 from rich.table import Table
-from rich.progress import Progress
+from rich.progress import Progress, BarColumn, TextColumn
 
 from woocommerce_client import WooCommerceClient
 from category_sync import CategorySync
@@ -116,7 +116,8 @@ class ProductSync:
 
     def build_product_data(self, product: Dict, category_map: Dict[int, int],
                            brand_map: Dict[int, int], sync_price: bool = True,
-                           sync_stock: bool = True) -> Dict:
+                           sync_stock: bool = True,
+                           price_offset: Optional[Tuple[str, float]] = None) -> Dict:
         """
         Build a full payload for creating a product on the destination site.
 
@@ -126,6 +127,7 @@ class ProductSync:
             brand_map: Source brand ID -> destination brand ID
             sync_price: If False, price fields are left untouched
             sync_stock: If False, stock fields are left untouched
+            price_offset: Parsed offset (see parse_price_offset) applied to prices
         """
         data = {
             'name': product.get('name', ''),
@@ -145,16 +147,17 @@ class ProductSync:
         # Price
         if sync_price:
             if product.get('regular_price'):
-                data['regular_price'] = product['regular_price']
+                data['regular_price'] = self.apply_price_offset(product['regular_price'], price_offset)
             if product.get('sale_price'):
-                data['sale_price'] = product['sale_price']
+                data['sale_price'] = self.apply_price_offset(product['sale_price'], price_offset)
 
         # Stock
         if sync_stock:
-            data['manage_stock'] = product.get('manage_stock', False)
-            if product.get('manage_stock') and product.get('stock_quantity') is not None:
-                data['stock_quantity'] = product.get('stock_quantity')
-            data['stock_status'] = product.get('stock_status', 'instock')
+            manage_stock = bool(product.get('manage_stock'))
+            data['manage_stock'] = manage_stock
+            if manage_stock and product.get('stock_quantity') is not None:
+                data['stock_quantity'] = product['stock_quantity']
+            data['stock_status'] = product.get('stock_status') or 'instock'
 
         # Categories (mapped)
         mapped_categories = [
@@ -198,12 +201,14 @@ class ProductSync:
 
     def build_update_data(self, diff: Dict, source_product: Dict, dest_product: Dict,
                           category_map: Dict[int, int], brand_map: Dict[int, int],
-                          sync_price: bool, sync_stock: bool) -> Dict:
+                          sync_price: bool, sync_stock: bool,
+                          price_offset: Optional[Tuple[str, float]] = None) -> Dict:
         """
         Build an update payload containing only the differing fields.
 
         Price/stock are only included when the corresponding sync flag is enabled,
-        otherwise those fields are left untouched on the destination.
+        otherwise those fields are left untouched on the destination. When enabled,
+        prices are written with the destination offset applied.
         """
         data = {}
 
@@ -229,15 +234,16 @@ class ProductSync:
 
         if diff['price'] and sync_price:
             if source_product.get('regular_price'):
-                data['regular_price'] = source_product['regular_price']
+                data['regular_price'] = self.apply_price_offset(source_product['regular_price'], price_offset)
             if source_product.get('sale_price'):
-                data['sale_price'] = source_product['sale_price']
+                data['sale_price'] = self.apply_price_offset(source_product['sale_price'], price_offset)
 
         if diff['stock'] and sync_stock:
-            data['manage_stock'] = source_product.get('manage_stock', False)
-            if source_product.get('manage_stock') and source_product.get('stock_quantity') is not None:
-                data['stock_quantity'] = source_product.get('stock_quantity')
-            data['stock_status'] = source_product.get('stock_status', 'instock')
+            manage_stock = bool(source_product.get('manage_stock'))
+            data['manage_stock'] = manage_stock
+            if manage_stock and source_product.get('stock_quantity') is not None:
+                data['stock_quantity'] = source_product['stock_quantity']
+            data['stock_status'] = source_product.get('stock_status') or 'instock'
 
         if diff['image']:
             if source_product.get('images'):
@@ -311,9 +317,13 @@ class ProductSync:
         }
 
     def diff_products(self, source_product: Dict, dest_product: Dict,
-                      category_map: Dict[int, int], brand_map: Dict[int, int]) -> Dict:
+                      category_map: Dict[int, int], brand_map: Dict[int, int],
+                      price_offset: Optional[Tuple[str, float]] = None) -> Dict:
         """
         Compute which field groups differ between a source and destination product.
+
+        Price comparison uses the source price with the destination offset applied,
+        so an intentional offset is not reported as a difference on every run.
         """
         diff = {
             'basic': False,
@@ -351,9 +361,11 @@ class ProductSync:
             if st != dt:
                 diff['basic'] = True
 
-        # Price
-        if ((source_product.get('regular_price') or '') != (dest_product.get('regular_price') or '') or
-                (source_product.get('sale_price') or '') != (dest_product.get('sale_price') or '')):
+        # Price (source price adjusted by the destination offset)
+        expected_regular = self.apply_price_offset(source_product.get('regular_price') or '', price_offset)
+        expected_sale = self.apply_price_offset(source_product.get('sale_price') or '', price_offset)
+        if (expected_regular != (dest_product.get('regular_price') or '') or
+                expected_sale != (dest_product.get('sale_price') or '')):
             diff['price'] = True
 
         # Stock
@@ -403,32 +415,146 @@ class ProductSync:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def prompt_yes_no(message: str) -> bool:
-        """Ask the user a yes/no question, defaulting to No."""
+    def prompt_yes_no(message: str, default_yes: bool = False) -> bool:
+        """Ask the user a yes/no question, defaulting to No unless default_yes is set."""
+        hint = "(Y/n)" if default_yes else "(y/N)"
         try:
-            answer = console.input(f"  {message} [bold](y/N):[/bold] ").strip().lower()
+            answer = console.input(f"  {message} [bold]{hint}:[/bold] ").strip().lower()
         except (EOFError, KeyboardInterrupt):
+            return default_yes
+        if not answer:
+            return default_yes
+        if answer in ('y', 'yes'):
+            return True
+        if answer in ('n', 'no'):
             return False
-        return answer in ('y', 'yes')
+        return default_yes
+
+    # ------------------------------------------------------------------
+    # Price offset
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def parse_price_offset(text: str) -> Optional[Tuple[str, float]]:
+        """
+        Parse a price offset expression for the destination site.
+
+        Accepted forms:
+            "" / "0" / "+0" / "-0"  -> None (price kept as-is)
+            "-15%" / "+10%"         -> ("percent", amount)
+            "+20000" / "-500" / "500" -> ("fixed", amount)
+
+        Returns:
+            None when the price should be used as-is, otherwise a
+            (mode, amount) tuple where mode is 'percent' or 'fixed'.
+
+        Raises:
+            ValueError: If the expression cannot be parsed.
+        """
+        text = text.strip().replace(' ', '')
+        if not text:
+            return None
+
+        is_percent = text.endswith('%')
+        body = text[:-1] if is_percent else text
+
+        try:
+            amount = float(body)
+        except ValueError:
+            raise ValueError(
+                f"Invalid price offset '{text}'. Use -15%, +20000, or 0."
+            )
+
+        if amount == 0:
+            return None
+        return ('percent' if is_percent else 'fixed', amount)
+
+    @staticmethod
+    def apply_price_offset(price: str, offset: Optional[Tuple[str, float]]) -> str:
+        """Apply a parsed offset to a WooCommerce price string."""
+        if not price or offset is None:
+            return price
+        try:
+            value = float(price)
+        except ValueError:
+            return price
+
+        mode, amount = offset
+        if mode == 'percent':
+            value = value * (1 + amount / 100)
+        else:
+            value = value + amount
+
+        if value <= 0:
+            return '0'
+
+        # Round the last two digits to 0 (nearest 100, half-up) for prices of
+        # 100+, e.g. 14372 -> 14400. Smaller prices keep 2-decimal precision.
+        if value >= 100:
+            return str(int(value / 100 + 0.5) * 100)
+
+        value = round(value, 2)
+        if value == int(value):
+            return str(int(value))
+        return f"{value:.2f}"
+
+    @staticmethod
+    def describe_price_offset(offset: Optional[Tuple[str, float]]) -> str:
+        """Human-readable description of a parsed offset."""
+        if offset is None:
+            return "as-is"
+        mode, amount = offset
+        if mode == 'percent':
+            return f"{amount:+g}%"
+        return f"{amount:+g}"
+
+    def prompt_price_offset(self) -> Optional[Tuple[str, float]]:
+        """Ask the user for a destination price offset, re-prompting on bad input."""
+        console.print(
+            "  [cyan]Price offset for destination[/cyan] "
+            "[dim](-15% = percent decrease, +20000 = static increase, 0 = keep as-is)[/dim]"
+        )
+        console.print(
+            "[dim]  Prices of 100+ are rounded to the nearest 100 (e.g. 14372 -> 14400)[/dim]"
+        )
+        while True:
+            try:
+                raw = console.input("  Enter price offset [bold](default: 0):[/bold] ").strip()
+            except (EOFError, KeyboardInterrupt):
+                return None
+            try:
+                return self.parse_price_offset(raw)
+            except ValueError as e:
+                console.print(f"[red]  {e}[/red]")
 
     def sync_products(self, dry_run: bool = False, update_existing: bool = False,
                       sync_categories_first: bool = True,
                       sync_price: Optional[bool] = None,
-                      sync_stock: Optional[bool] = None) -> Dict:
+                      sync_stock: Optional[bool] = None,
+                      price_offset: Optional[str] = None,
+                      price_stock_only: bool = False) -> Dict:
         """
         Synchronize products from source to destination.
-        
+
         Args:
             dry_run: If True, only show what would be done without making changes
             update_existing: If True, update existing products with source data
             sync_categories_first: If True, ensure categories exist before syncing products
             sync_price: If None, ask the user whether to sync prices; False leaves prices untouched
-            sync_stock: If None, ask the user whether to sync stock; False leaves stock untouched
-            
+            sync_stock: If None, ask the user whether to sync stock (defaults to Yes);
+                False leaves stock untouched
+            price_offset: Raw offset expression (e.g. "-15%", "+20000"); if None the user is
+                asked whenever prices are synced
+            price_stock_only: If True, only price and stock fields of existing products are
+                synced — no new products are created and no other fields are touched
+
         Returns:
             Dictionary with sync results
         """
-        console.print("[bold blue]Starting product synchronization...[/bold blue]")
+        if price_stock_only:
+            console.print("[bold blue]Starting price + stock synchronization...[/bold blue]")
+        else:
+            console.print("[bold blue]Starting product synchronization...[/bold blue]")
 
         # Test connections
         console.print("[cyan]Testing connections...[/cyan]")
@@ -442,7 +568,15 @@ class ProductSync:
 
         console.print("[green]✓ Connections successful[/green]")
 
-        # Ask whether to sync prices and stock (skipped in dry run, defaults to True for preview)
+        # Price/stock mode: sync both fields on existing products only
+        if price_stock_only:
+            sync_price = True
+            sync_stock = True
+            update_existing = True
+            sync_categories_first = False
+
+        # Ask whether to sync prices and stock (price/stock prompts skipped in dry run
+        # for the yes/no questions, but the offset is still asked so the preview matches)
         if dry_run:
             sync_price = True if sync_price is None else sync_price
             sync_stock = True if sync_stock is None else sync_stock
@@ -450,28 +584,50 @@ class ProductSync:
             if sync_price is None:
                 sync_price = self.prompt_yes_no("Sync product prices from source to destination?")
             if sync_stock is None:
-                sync_stock = self.prompt_yes_no("Sync product stock from source to destination?")
+                sync_stock = self.prompt_yes_no(
+                    "Sync product stock status and quantity from source to destination?",
+                    default_yes=True,
+                )
+
+        offset = None
+        if sync_price:
+            if price_offset is not None:
+                offset = self.parse_price_offset(price_offset)
+            else:
+                offset = self.prompt_price_offset()
+
+        if sync_price:
+            price_label = (
+                f"[green]will be synced[/green] [dim]({self.describe_price_offset(offset)})[/dim]"
+            )
+        else:
+            price_label = "[yellow]left untouched[/yellow]"
 
         console.print(
-            f"  [cyan]Prices:[/cyan] {'[green]will be synced[/green]' if sync_price else '[yellow]left untouched[/yellow]'} | "
+            f"  [cyan]Prices:[/cyan] {price_label} | "
             f"[cyan]Stock:[/cyan] {'[green]will be synced[/green]' if sync_stock else '[yellow]left untouched[/yellow]'}"
         )
 
-        # Optionally sync categories first so category mapping is complete
-        if sync_categories_first:
-            console.print("\n[cyan]Ensuring categories exist on destination...[/cyan]")
-            CategorySync().sync_categories(dry_run=dry_run, update_existing=False)
-
-        console.print("\n[cyan]Building category mapping...[/cyan]")
-        category_map = self.build_category_map()
-        console.print(f"[green]✓ Mapped {len(category_map)} categories[/green]")
-
-        console.print("[cyan]Building brand mapping...[/cyan]")
-        brand_map = self.build_brand_map()
-        if brand_map:
-            console.print(f"[green]✓ Mapped {len(brand_map)} brands[/green]")
+        if price_stock_only:
+            # This mode never touches categories/brands - skip mapping entirely
+            category_map = {}
+            brand_map = {}
         else:
-            console.print("[dim]No brands found/feature not enabled - skipping brands[/dim]")
+            # Optionally sync categories first so category mapping is complete
+            if sync_categories_first:
+                console.print("\n[cyan]Ensuring categories exist on destination...[/cyan]")
+                CategorySync().sync_categories(dry_run=dry_run, update_existing=False)
+
+            console.print("\n[cyan]Building category mapping...[/cyan]")
+            category_map = self.build_category_map()
+            console.print(f"[green]✓ Mapped {len(category_map)} categories[/green]")
+
+            console.print("[cyan]Building brand mapping...[/cyan]")
+            brand_map = self.build_brand_map()
+            if brand_map:
+                console.print(f"[green]✓ Mapped {len(brand_map)} brands[/green]")
+            else:
+                console.print("[dim]No brands found/feature not enabled - skipping brands[/dim]")
 
         # Get products from both sites
         with Progress() as progress:
@@ -496,91 +652,124 @@ class ProductSync:
         }
 
         # Create new products
-        if comparison['to_create']:
+        if comparison['to_create'] and price_stock_only:
+            console.print(
+                f"\n[dim]Price/stock mode: {len(comparison['to_create'])} new products "
+                f"on destination will not be created[/dim]"
+            )
+
+        if comparison['to_create'] and not price_stock_only:
             console.print(f"\n[bold yellow]Creating {len(comparison['to_create'])} new products:[/bold yellow]")
 
-            for product in comparison['to_create']:
-                product_data = self.build_product_data(product, category_map, brand_map, sync_price, sync_stock)
+            with Progress(
+                TextColumn("[bold cyan]{task.description}"),
+                BarColumn(),
+                TextColumn("{task.completed}/{task.total} done"),
+                console=console,
+            ) as progress:
+                task = progress.add_task("Creating", total=len(comparison['to_create']))
 
-                if not dry_run:
-                    try:
-                        console.print(f"  Creating: {product.get('name', '(unnamed)')}", end="")
-                        if product_data.get('sku'):
-                            console.print(f" [dim](SKU: {product_data['sku']})[/dim]", end="")
-                        console.print("...", end="")
+                for product in comparison['to_create']:
+                    product_name = product.get('name', '(unnamed)')
+                    progress.update(task, description=f"Creating {product_name}")
 
-                        created = self.destination_client.create_product(product_data)
-                        results['created'].append(created)
-                        console.print("[green] ✓[/green]")
-                    except Exception as e:
-                        console.print(f"[red] ✗ Error: {str(e)}[/red]")
-                        results['errors'].append({
-                            'product': product.get('name', '(unnamed)'),
-                            'error': str(e)
-                        })
-                else:
-                    sku_info = f" (SKU: {product_data.get('sku')})" if product_data.get('sku') else ""
-                    console.print(f"  [dim]Would create: {product.get('name', '(unnamed)')}{sku_info}[/dim]")
+                    product_data = self.build_product_data(
+                        product, category_map, brand_map, sync_price, sync_stock, offset
+                    )
+                    sku_info = f" (SKU: {product_data['sku']})" if product_data.get('sku') else ""
+
+                    if not dry_run:
+                        try:
+                            created = self.destination_client.create_product(product_data)
+                            results['created'].append(created)
+                            progress.console.print(f"  Creating: {product_name}[dim]{sku_info}[/dim]... [green]✓[/green]")
+                        except Exception as e:
+                            progress.console.print(f"  Creating: {product_name}[dim]{sku_info}[/dim]... [red]✗ Error: {str(e)}[/red]")
+                            results['errors'].append({
+                                'product': product_name,
+                                'error': str(e)
+                            })
+                    else:
+                        progress.console.print(f"  [dim]Would create: {product_name}{sku_info}[/dim]")
+
+                    progress.advance(task)
 
         # Update existing products if requested
         if update_existing and comparison['existing']:
             console.print(f"\n[bold yellow]Updating {len(comparison['existing'])} existing products:[/bold yellow]")
 
-            for pair in comparison['existing']:
-                source_product = pair['source']
-                dest_product = pair['destination']
+            with Progress(
+                TextColumn("[bold cyan]{task.description}"),
+                BarColumn(),
+                TextColumn("{task.completed}/{task.total} done"),
+                console=console,
+            ) as progress:
+                task = progress.add_task("Updating", total=len(comparison['existing']))
 
-                diff = self.diff_products(source_product, dest_product, category_map, brand_map)
-                if not any(diff.values()):
-                    continue
+                for pair in comparison['existing']:
+                    source_product = pair['source']
+                    dest_product = pair['destination']
+                    product_name = source_product.get('name', '(unnamed)')
+                    progress.update(task, description=f"Updating {product_name}")
 
-                product_name = source_product.get('name', '(unnamed)')
+                    diff = self.diff_products(
+                        source_product, dest_product, category_map, brand_map, offset
+                    )
+                    if price_stock_only:
+                        # Only price and stock may change in this mode
+                        for key in ('basic', 'image', 'categories', 'brands', 'meta'):
+                            diff[key] = False
+                    if not any(diff.values()):
+                        progress.advance(task)
+                        continue
 
-                if not dry_run:
-                    console.print(f"  Differences found for '{product_name}':")
-                    labels = {
-                        'basic': 'Details (title, description, attrs, etc.)',
-                        'price': 'Price',
-                        'stock': 'Stock',
-                        'image': 'Images (featured/gallery)',
-                        'categories': 'Categories',
-                        'brands': 'Brands',
-                        'meta': 'Meta data'
-                    }
-                    for key, changed in diff.items():
-                        if changed:
-                            console.print(f"    [dim]- {labels[key]} differs[/dim]")
+                    if not dry_run:
+                        progress.console.print(f"  Differences found for '{product_name}':")
+                        labels = {
+                            'basic': 'Details (title, description, attrs, etc.)',
+                            'price': 'Price',
+                            'stock': 'Stock',
+                            'image': 'Images (featured/gallery)',
+                            'categories': 'Categories',
+                            'brands': 'Brands',
+                            'meta': 'Meta data'
+                        }
+                        for key, changed in diff.items():
+                            if changed:
+                                progress.console.print(f"    [dim]- {labels[key]} differs[/dim]")
 
-                if diff['price'] and not sync_price:
-                    console.print(f"    [dim]~ Price differs ({source_product.get('regular_price')} vs {dest_product.get('regular_price')}) - left untouched[/dim]")
+                    if diff['price'] and not sync_price:
+                        progress.console.print(f"    [dim]~ Price differs ({source_product.get('regular_price')} vs {dest_product.get('regular_price')}) - left untouched[/dim]")
 
-                if diff['stock'] and not sync_stock:
-                    console.print(f"    [dim]~ Stock differs ({source_product.get('stock_quantity')} vs {dest_product.get('stock_quantity')}) - left untouched[/dim]")
+                    if diff['stock'] and not sync_stock:
+                        progress.console.print(f"    [dim]~ Stock differs ({source_product.get('stock_quantity')} vs {dest_product.get('stock_quantity')}) - left untouched[/dim]")
 
-                update_data = self.build_update_data(
-                    diff, source_product, dest_product, category_map, brand_map,
-                    sync_price, sync_stock
-                )
+                    update_data = self.build_update_data(
+                        diff, source_product, dest_product, category_map, brand_map,
+                        sync_price, sync_stock, offset
+                    )
 
-                if not update_data:
-                    console.print(f"  [dim]Skipping '{product_name}' - no changes accepted[/dim]")
-                    results['skipped'].append(product_name)
-                    continue
+                    if not update_data:
+                        progress.console.print(f"  [dim]Skipping '{product_name}' - no changes accepted[/dim]")
+                        results['skipped'].append(product_name)
+                        progress.advance(task)
+                        continue
 
-                if not dry_run:
-                    try:
-                        console.print(f"  Updating: {product_name}...", end="")
-                        updated = self.destination_client.update_product(dest_product['id'], update_data)
-                        results['updated'].append(updated)
-                        console.print("[green] ✓[/green]")
-                    except Exception as e:
-                        console.print(f"[red] ✗ Error: {str(e)}[/red]")
-                        results['errors'].append({
-                            'product': product_name,
-                            'error': str(e)
-                        })
-                else:
-                    console.print(f"  [dim]Would update: {product_name}[/dim]")
+                    if not dry_run:
+                        try:
+                            updated = self.destination_client.update_product(dest_product['id'], update_data)
+                            results['updated'].append(updated)
+                            progress.console.print(f"  Updating: {product_name}... [green]✓[/green]")
+                        except Exception as e:
+                            progress.console.print(f"  Updating: {product_name}... [red]✗ Error: {str(e)}[/red]")
+                            results['errors'].append({
+                                'product': product_name,
+                                'error': str(e)
+                            })
+                    else:
+                        progress.console.print(f"  [dim]Would update: {product_name}[/dim]")
+
+                    progress.advance(task)
 
         # Display summary
         self.display_summary(results, dry_run)

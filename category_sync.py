@@ -5,7 +5,7 @@ import json
 from typing import Dict, List, Optional
 from rich.console import Console
 from rich.table import Table
-from rich.progress import Progress
+from rich.progress import Progress, BarColumn, TextColumn
 
 from woocommerce_client import WooCommerceClient
 
@@ -150,109 +150,127 @@ class CategorySync:
         # Create new categories in correct order (parents first)
         if comparison['to_create']:
             console.print(f"\n[bold yellow]Creating {len(comparison['to_create'])} new categories in order (parents first):[/bold yellow]")
-            
+
             # Track created categories to map parent IDs
             created_category_map = {}  # source_id -> dest_id
             dest_by_name = comparison.get('dest_by_name', {})
             dest_by_slug = comparison.get('dest_by_slug', {})
-            
-            for category in comparison['to_create']:
-                # Prepare category data for creation
-                category_data = {
-                    'name': category['name'],
-                    'slug': category['slug'],
-                    'description': category.get('description', ''),
-                    'display': category.get('display', 'default'),
-                    'image': category.get('image', {})
-                }
-                
-                # Handle parent relationship
-                parent_id = category.get('parent', 0)
-                if parent_id != 0:
-                    # Check if parent was already created in this sync
-                    if parent_id in created_category_map:
-                        category_data['parent'] = created_category_map[parent_id]
-                    else:
-                        # Check if parent exists in destination by name
-                        source_by_id = comparison.get('source_by_id', {})
-                        if parent_id in source_by_id:
-                            parent_cat = source_by_id[parent_id]
-                            parent_name = parent_cat['name'].lower()
-                            if parent_name in dest_by_name:
-                                category_data['parent'] = dest_by_name[parent_name]['id']
-                            else:
-                                console.print(f"[yellow]  Warning: Parent category '{parent_cat['name']}' not found in destination, creating as top-level[/yellow]")
-                                # Parent will be created later or doesn't exist, create as top-level
-                                category_data['parent'] = 0
-                
-                if not dry_run:
-                    try:
-                        console.print(f"  Creating: {category['name']}", end="")
-                        if 'parent' in category_data and category_data['parent'] != 0:
-                            console.print(f" (parent ID: {category_data['parent']})", end="")
-                        console.print("...", end="")
-                        
-                        created = self.destination_client.create_category(category_data)
-                        results['created'].append(created)
-                        
-                        # Map source ID to destination ID for child categories
-                        created_category_map[category['id']] = created['id']
-                        
-                        console.print("[green] ✓[/green]")
-                    except Exception as e:
-                        console.print(f"[red] ✗ Error: {str(e)}[/red]")
-                        results['errors'].append({
-                            'category': category['name'],
-                            'error': str(e)
-                        })
-                else:
+
+            with Progress(
+                TextColumn("[bold cyan]{task.description}"),
+                BarColumn(),
+                TextColumn("{task.completed}/{task.total} done"),
+                console=console,
+            ) as progress:
+                task = progress.add_task("Creating", total=len(comparison['to_create']))
+
+                for category in comparison['to_create']:
+                    progress.update(task, description=f"Creating {category['name']}")
+
+                    # Prepare category data for creation
+                    category_data = {
+                        'name': category['name'],
+                        'slug': category['slug'],
+                        'description': category.get('description', ''),
+                        'display': category.get('display', 'default'),
+                        'image': category.get('image', {})
+                    }
+
+                    # Handle parent relationship
+                    parent_id = category.get('parent', 0)
+                    if parent_id != 0:
+                        # Check if parent was already created in this sync
+                        if parent_id in created_category_map:
+                            category_data['parent'] = created_category_map[parent_id]
+                        else:
+                            # Check if parent exists in destination by name
+                            source_by_id = comparison.get('source_by_id', {})
+                            if parent_id in source_by_id:
+                                parent_cat = source_by_id[parent_id]
+                                parent_name = parent_cat['name'].lower()
+                                if parent_name in dest_by_name:
+                                    category_data['parent'] = dest_by_name[parent_name]['id']
+                                else:
+                                    progress.console.print(f"[yellow]  Warning: Parent category '{parent_cat['name']}' not found in destination, creating as top-level[/yellow]")
+                                    # Parent will be created later or doesn't exist, create as top-level
+                                    category_data['parent'] = 0
+
                     parent_info = ""
                     if 'parent' in category_data and category_data['parent'] != 0:
                         parent_info = f" (parent ID: {category_data['parent']})"
-                    console.print(f"  [dim]Would create: {category['name']}{parent_info}[/dim]")
-        
-        # Update existing categories if requested
-        if update_existing and comparison['existing']:
-            console.print(f"\n[bold yellow]Updating {len(comparison['existing'])} existing categories:[/bold yellow]")
-            
-            for pair in comparison['existing']:
-                source_cat = pair['source']
-                dest_cat = pair['destination']
-                
-                # Check if update is needed
-                source_image = source_cat.get('image') or {}
-                dest_image = dest_cat.get('image') or {}
-                needs_image_update = (source_image.get('id') or source_image.get('src')) != (dest_image.get('id') or dest_image.get('src'))
-                needs_update = (
-                    source_cat.get('description', '') != dest_cat.get('description', '') or
-                    source_cat.get('display', 'default') != dest_cat.get('display', 'default') or
-                    needs_image_update
-                )
-                
-                if needs_update:
-                    update_data = {
-                        'description': source_cat.get('description', ''),
-                        'display': source_cat.get('display', 'default')
-                    }
-                    
-                    # Sync image if it exists on the source category
-                    if source_image:
-                        update_data['image'] = source_image
-                    
+
                     if not dry_run:
                         try:
-                            console.print(f"  Updating: {source_cat['name']}...", end="")
-                            updated = self.destination_client.update_category(dest_cat['id'], update_data)
-                            results['updated'].append(updated)
-                            console.print("[green] ✓[/green]")
+                            created = self.destination_client.create_category(category_data)
+                            results['created'].append(created)
+
+                            # Map source ID to destination ID for child categories
+                            created_category_map[category['id']] = created['id']
+
+                            progress.console.print(f"  Creating: {category['name']}{parent_info}... [green]✓[/green]")
                         except Exception as e:
-                            console.print(f"[red] ✗ Error: {str(e)}[/red]")
+                            progress.console.print(f"  Creating: {category['name']}{parent_info}... [red]✗ Error: {str(e)}[/red]")
                             results['errors'].append({
-                                'category': source_cat['name'],
+                                'category': category['name'],
                                 'error': str(e)
                             })
                     else:
-                        console.print(f"  [dim]Would update: {source_cat['name']}[/dim]")
+                        progress.console.print(f"  [dim]Would create: {category['name']}{parent_info}[/dim]")
+
+                    progress.advance(task)
+
+        # Update existing categories if requested
+        if update_existing and comparison['existing']:
+            console.print(f"\n[bold yellow]Updating {len(comparison['existing'])} existing categories:[/bold yellow]")
+
+            with Progress(
+                TextColumn("[bold cyan]{task.description}"),
+                BarColumn(),
+                TextColumn("{task.completed}/{task.total} done"),
+                console=console,
+            ) as progress:
+                task = progress.add_task("Updating", total=len(comparison['existing']))
+
+                for pair in comparison['existing']:
+                    source_cat = pair['source']
+                    dest_cat = pair['destination']
+                    progress.update(task, description=f"Updating {source_cat['name']}")
+
+                    # Check if update is needed
+                    source_image = source_cat.get('image') or {}
+                    dest_image = dest_cat.get('image') or {}
+                    needs_image_update = (source_image.get('id') or source_image.get('src')) != (dest_image.get('id') or dest_image.get('src'))
+                    needs_update = (
+                        source_cat.get('description', '') != dest_cat.get('description', '') or
+                        source_cat.get('display', 'default') != dest_cat.get('display', 'default') or
+                        needs_image_update
+                    )
+
+                    if needs_update:
+                        update_data = {
+                            'description': source_cat.get('description', ''),
+                            'display': source_cat.get('display', 'default')
+                        }
+
+                        # Sync image if it exists on the source category
+                        if source_image:
+                            update_data['image'] = source_image
+
+                        if not dry_run:
+                            try:
+                                updated = self.destination_client.update_category(dest_cat['id'], update_data)
+                                results['updated'].append(updated)
+                                progress.console.print(f"  Updating: {source_cat['name']}... [green]✓[/green]")
+                            except Exception as e:
+                                progress.console.print(f"  Updating: {source_cat['name']}... [red]✗ Error: {str(e)}[/red]")
+                                results['errors'].append({
+                                    'category': source_cat['name'],
+                                    'error': str(e)
+                                })
+                        else:
+                            progress.console.print(f"  [dim]Would update: {source_cat['name']}[/dim]")
+
+                    progress.advance(task)
         
         # Display summary
         self.display_summary(results, dry_run)
