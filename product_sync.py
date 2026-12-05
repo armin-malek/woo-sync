@@ -2,6 +2,8 @@
 Product synchronization logic for moving products between WooCommerce sites.
 """
 import json
+import re
+from uuid import uuid4
 from typing import Dict, List, Optional, Tuple
 from rich.console import Console
 from rich.table import Table
@@ -99,6 +101,7 @@ class ProductSync:
             m['key']: m['value']
             for m in source_product.get('meta_data', [])
             if not str(m.get('key', '')).startswith('_')
+            and not self.is_volatile_meta(m['key'])
         }
 
         if dest_product is None:
@@ -144,12 +147,13 @@ class ProductSync:
         if any(dimensions.get(k) for k in ('length', 'width', 'height')):
             data['dimensions'] = dimensions
 
-        # Price
+        # Price - always send both fields so the destination mirrors the source
+        # 1:1, including clearing a stale sale price when the source has none
         if sync_price:
-            if product.get('regular_price'):
-                data['regular_price'] = self.apply_price_offset(product['regular_price'], price_offset)
-            if product.get('sale_price'):
-                data['sale_price'] = self.apply_price_offset(product['sale_price'], price_offset)
+            data['regular_price'] = self.apply_price_offset(product.get('regular_price') or '', price_offset)
+            data['sale_price'] = self.apply_price_offset(product.get('sale_price') or '', price_offset)
+            data['date_on_sale_from'] = product.get('date_on_sale_from')
+            data['date_on_sale_to'] = product.get('date_on_sale_to')
 
         # Stock
         if sync_stock:
@@ -232,11 +236,13 @@ class ProductSync:
             if attributes:
                 data['attributes'] = attributes
 
+        # Always include sale price and sale dates so a stale destination
+        # discount is cleared when the source has none
         if diff['price'] and sync_price:
-            if source_product.get('regular_price'):
-                data['regular_price'] = self.apply_price_offset(source_product['regular_price'], price_offset)
-            if source_product.get('sale_price'):
-                data['sale_price'] = self.apply_price_offset(source_product['sale_price'], price_offset)
+            data['regular_price'] = self.apply_price_offset(source_product.get('regular_price') or '', price_offset)
+            data['sale_price'] = self.apply_price_offset(source_product.get('sale_price') or '', price_offset)
+            data['date_on_sale_from'] = source_product.get('date_on_sale_from')
+            data['date_on_sale_to'] = source_product.get('date_on_sale_to')
 
         if diff['stock'] and sync_stock:
             manage_stock = bool(source_product.get('manage_stock'))
@@ -275,18 +281,224 @@ class ProductSync:
         return data
 
     # ------------------------------------------------------------------
+    # UUID matching
+    # ------------------------------------------------------------------
+
+    UUID_META_KEY = 'woo_sync_uuid'
+
+    # Per-site analytics/integration state: these change independently on each
+    # site (view counters, visit history, basalam sync state) and must never
+    # be compared or copied between sites - doing so caused a perpetual
+    # "Meta data differs" on every sync.
+    VOLATILE_META_EXACT = {'post_views_count', 'ekit_post_views_count', 'woodmart_history_of_visits'}
+    VOLATILE_META_PREFIXES = ('sync_basalam_',)
+
+    @classmethod
+    def is_volatile_meta(cls, key: str) -> bool:
+        """True for meta keys that are per-site state rather than product content."""
+        key = str(key)
+        if key in cls.VOLATILE_META_EXACT:
+            return True
+        if key.endswith('_views_count'):
+            return True
+        return key.startswith(cls.VOLATILE_META_PREFIXES)
+
+    @staticmethod
+    def image_name(src: str) -> str:
+        """Filename of an image URL, ignoring domain and query string."""
+        return src.split('?')[0].rstrip('/').split('/')[-1]
+
+    @classmethod
+    def dest_image_matches(cls, source_name: str, dest_name: str) -> bool:
+        """
+        True if the destination filename is the source name, possibly with
+        WordPress suffixes added on re-download (-N collisions, -scaled).
+
+        Each strip step is compared against the source name so real numeric
+        parts of filenames (product-6049-1.jpg) are never stripped past.
+        """
+        for _ in range(6):
+            if dest_name == source_name:
+                return True
+            stripped = re.sub(r'-\d+(?=\.[A-Za-z0-9]+$)', '', dest_name)
+            stripped = re.sub(r'-scaled(?=\.[A-Za-z0-9]+$)', '', stripped)
+            if stripped == dest_name:
+                return False
+            dest_name = stripped
+        return False
+
+    @classmethod
+    def images_match(cls, source_names: List[str], dest_names: List[str]) -> bool:
+        """
+        Compare image filename lists across the two sites.
+
+        Domains differ between sites, and WordPress renames files on the
+        destination during re-download, so a destination filename may be the
+        source name plus collision/big-image suffixes.
+        """
+        if len(source_names) != len(dest_names):
+            return False
+        return all(
+            cls.dest_image_matches(source_name, dest_name)
+            for source_name, dest_name in zip(source_names, dest_names)
+        )
+
+    @classmethod
+    def get_product_uuid(cls, product: Dict) -> Optional[str]:
+        """Return the sync UUID meta value for a product, if present."""
+        for m in product.get('meta_data', []):
+            if m.get('key') == cls.UUID_META_KEY:
+                value = m.get('value')
+                return str(value) if value not in (None, '') else None
+        return None
+
+    def assign_source_uuids(self, products: List[Dict], dry_run: bool = False) -> Tuple[int, List[Dict]]:
+        """
+        Ensure every source product carries a unique sync UUID meta field.
+
+        Two kinds of products get (re-)tagged:
+        - products missing the UUID meta field entirely
+        - products sharing a UUID with another source product - duplicating a
+          product on the source copies its meta, so all members of a colliding
+          group except the oldest get a fresh UUID
+
+        In dry-run mode UUIDs are only assigned in-memory so the preview
+        matches a real run without writing anything.
+
+        Returns:
+            (number of products tagged, list of per-product errors)
+        """
+        missing = [p for p in products if not self.get_product_uuid(p)]
+
+        # Find UUID collisions caused by product duplication copying the meta
+        by_uuid: Dict[str, List[Dict]] = {}
+        for product in products:
+            product_uuid = self.get_product_uuid(product)
+            if product_uuid:
+                by_uuid.setdefault(product_uuid, []).append(product)
+        duplicates = []
+        for group in by_uuid.values():
+            if len(group) > 1:
+                # Keep the oldest product's UUID, re-tag the rest
+                group_sorted = sorted(group, key=lambda p: p.get('id') or 0)
+                duplicates.extend(group_sorted[1:])
+        duplicate_ids = {p.get('id') for p in duplicates}
+
+        to_process = missing + duplicates
+        if not to_process:
+            return 0, []
+
+        if dry_run:
+            for product in to_process:
+                existing = next(
+                    (m for m in product.get('meta_data', [])
+                     if m.get('key') == self.UUID_META_KEY),
+                    None,
+                )
+                if existing is not None:
+                    existing['value'] = str(uuid4())
+                else:
+                    product.setdefault('meta_data', []).append({
+                        'key': self.UUID_META_KEY,
+                        'value': str(uuid4()),
+                    })
+            if missing:
+                console.print(f"[dim]Would tag {len(missing)} source products with UUIDs[/dim]")
+            if duplicates:
+                console.print(f"[dim]Would fix {len(duplicates)} products sharing a duplicated UUID[/dim]")
+            return len(to_process), []
+
+        console.print(
+            f"[cyan]Assigning UUIDs: {len(missing)} new, "
+            f"{len(duplicates)} duplicate fixes...[/cyan]"
+        )
+        assigned = 0
+        errors = []
+        with Progress(
+            TextColumn("[bold cyan]{task.description}"),
+            BarColumn(),
+            TextColumn("{task.completed}/{task.total} done"),
+            console=console,
+        ) as progress:
+            task = progress.add_task("Tagging", total=len(to_process))
+            for product in to_process:
+                product_name = product.get('name', '(unnamed)')
+                progress.update(task, description=f"Tagging {product_name}")
+                new_uuid = str(uuid4())
+                try:
+                    # Update the existing meta row in place when re-tagging so
+                    # the API does not accumulate duplicate keys
+                    existing = next(
+                        (m for m in product.get('meta_data', [])
+                         if m.get('key') == self.UUID_META_KEY),
+                        None,
+                    )
+                    meta_entry = {'key': self.UUID_META_KEY, 'value': new_uuid}
+                    if existing is not None and existing.get('id'):
+                        meta_entry = {'id': existing['id'], **meta_entry}
+                    self.source_client.update_product(
+                        product['id'], {'meta_data': [meta_entry]}
+                    )
+
+                    # Reflect the change in the in-memory product too, so
+                    # matching later in this run sees the new UUID
+                    if existing is not None:
+                        existing['value'] = new_uuid
+                    else:
+                        product.setdefault('meta_data', []).append({
+                            'key': self.UUID_META_KEY,
+                            'value': new_uuid,
+                        })
+
+                    assigned += 1
+                    if product.get('id') in duplicate_ids:
+                        action = "Re-tagged (duplicate UUID)"
+                    else:
+                        action = "Tagged"
+                    progress.console.print(
+                        f"  {action}: {product_name} [dim]({new_uuid})[/dim]... [green]✓[/green]"
+                    )
+                except Exception as e:
+                    progress.console.print(
+                        f"  Tagging: {product_name}... [red]✗ Error: {str(e)}[/red]"
+                    )
+                    errors.append({'product': product_name, 'error': str(e)})
+                progress.advance(task)
+
+        if missing:
+            console.print(f"[green]✓ Tagged {len(missing)} source products with UUIDs[/green]")
+        if duplicates:
+            console.print(
+                f"[green]✓ Fixed {len(duplicates)} products sharing a duplicated UUID[/green]"
+            )
+
+        return assigned, errors
+
+    # ------------------------------------------------------------------
     # Comparison / diff
     # ------------------------------------------------------------------
 
     def compare_products(self, source_products: List[Dict], dest_products: List[Dict]) -> Dict:
         """
         Compare products between source and destination.
-        
-        Products are matched by SKU first, then by name.
+
+        Products are matched by sync UUID first (most reliable), then by SKU,
+        then by name. Products without a UUID keep the legacy SKU/name matching.
         """
+        dest_by_uuid = {}
         dest_by_sku = {}
         dest_by_name = {}
+        # Ignore UUIDs that appear on more than one destination product -
+        # matching by them would be ambiguous, so those fall back to sku/name
+        uuid_counts: Dict[str, int] = {}
         for product in dest_products:
+            product_uuid = self.get_product_uuid(product)
+            if product_uuid:
+                uuid_counts[product_uuid] = uuid_counts.get(product_uuid, 0) + 1
+        for product in dest_products:
+            product_uuid = self.get_product_uuid(product)
+            if product_uuid and uuid_counts[product_uuid] == 1:
+                dest_by_uuid[product_uuid] = product
             sku = product.get('sku', '')
             if sku:
                 dest_by_sku[sku.lower()] = product
@@ -296,24 +508,37 @@ class ProductSync:
 
         to_create = []
         existing = []
+        matched_by_uuid = 0
+        matched_dest_ids = set()
         for source_product in source_products:
-            sku = source_product.get('sku', '')
-            match = None
-            if sku and sku.lower() in dest_by_sku:
-                match = dest_by_sku[sku.lower()]
-            elif source_product.get('name', '').lower() in dest_by_name:
-                match = dest_by_name[source_product['name'].lower()]
+            product_uuid = self.get_product_uuid(source_product)
+            match = dest_by_uuid.get(product_uuid) if product_uuid else None
+            if match is not None:
+                matched_by_uuid += 1
+
+            if match is None:
+                sku = source_product.get('sku', '')
+                if sku and sku.lower() in dest_by_sku:
+                    match = dest_by_sku[sku.lower()]
+                elif source_product.get('name', '').lower() in dest_by_name:
+                    match = dest_by_name[source_product['name'].lower()]
 
             if match:
                 existing.append({'source': source_product, 'destination': match})
+                matched_dest_ids.add(match.get('id'))
             else:
                 to_create.append(source_product)
+
+        # Destination products no source product matched (candidates for removal)
+        to_delete = [p for p in dest_products if p.get('id') not in matched_dest_ids]
 
         return {
             'total_source': len(source_products),
             'total_destination': len(dest_products),
             'to_create': to_create,
-            'existing': existing
+            'existing': existing,
+            'matched_by_uuid': matched_by_uuid,
+            'to_delete': to_delete,
         }
 
     def diff_products(self, source_product: Dict, dest_product: Dict,
@@ -361,11 +586,13 @@ class ProductSync:
             if st != dt:
                 diff['basic'] = True
 
-        # Price (source price adjusted by the destination offset)
+        # Price (source price adjusted by the destination offset, sale dates included)
         expected_regular = self.apply_price_offset(source_product.get('regular_price') or '', price_offset)
         expected_sale = self.apply_price_offset(source_product.get('sale_price') or '', price_offset)
         if (expected_regular != (dest_product.get('regular_price') or '') or
-                expected_sale != (dest_product.get('sale_price') or '')):
+                expected_sale != (dest_product.get('sale_price') or '') or
+                (source_product.get('date_on_sale_from') or '') != (dest_product.get('date_on_sale_from') or '') or
+                (source_product.get('date_on_sale_to') or '') != (dest_product.get('date_on_sale_to') or '')):
             diff['price'] = True
 
         # Stock
@@ -374,10 +601,11 @@ class ProductSync:
                 bool(source_product.get('manage_stock')) != bool(dest_product.get('manage_stock'))):
             diff['stock'] = True
 
-        # Images (featured + gallery)
-        source_imgs = [i.get('src') for i in source_product.get('images', [])]
-        dest_imgs = [i.get('src') for i in dest_product.get('images', [])]
-        if source_imgs != dest_imgs:
+        # Images (featured + gallery) - compare filenames: sites use different
+        # domains and WordPress renames collisions on re-download
+        source_imgs = [self.image_name(i.get('src', '')) for i in source_product.get('images', [])]
+        dest_imgs = [self.image_name(i.get('src', '')) for i in dest_product.get('images', [])]
+        if not self.images_match(source_imgs, dest_imgs):
             diff['image'] = True
 
         # Categories
@@ -396,14 +624,16 @@ class ProductSync:
         if source_brand_ids != dest_brand_ids:
             diff['brands'] = True
 
-        # Meta data (non-internal keys only)
+        # Meta data (non-internal keys only, volatile per-site state excluded)
         source_metas = {
             m['key']: m['value'] for m in source_product.get('meta_data', [])
             if not str(m.get('key', '')).startswith('_')
+            and not self.is_volatile_meta(m['key'])
         }
         dest_metas = {
             m['key']: m['value'] for m in dest_product.get('meta_data', [])
             if not str(m.get('key', '')).startswith('_')
+            and not self.is_volatile_meta(m['key'])
         }
         if source_metas != dest_metas:
             diff['meta'] = True
@@ -532,7 +762,9 @@ class ProductSync:
                       sync_price: Optional[bool] = None,
                       sync_stock: Optional[bool] = None,
                       price_offset: Optional[str] = None,
-                      price_stock_only: bool = False) -> Dict:
+                      price_stock_only: bool = False,
+                      uuid_matching: Optional[bool] = None,
+                      remove_orphans: Optional[bool] = None) -> Dict:
         """
         Synchronize products from source to destination.
 
@@ -547,6 +779,12 @@ class ProductSync:
                 asked whenever prices are synced
             price_stock_only: If True, only price and stock fields of existing products are
                 synced — no new products are created and no other fields are touched
+            uuid_matching: If True, source products missing the sync UUID meta field are
+                tagged with one; if None, ask the user (defaults to Yes). Products are
+                always matched by UUID first when a UUID is present.
+            remove_orphans: If True, destination products with no matching source product
+                are deleted; if None, ask the user (defaults to No, dry run previews it).
+                Never enabled in price_stock_only mode.
 
         Returns:
             Dictionary with sync results
@@ -608,6 +846,40 @@ class ProductSync:
             f"[cyan]Stock:[/cyan] {'[green]will be synced[/green]' if sync_stock else '[yellow]left untouched[/yellow]'}"
         )
 
+        # UUID matching: tag source products missing a UUID (writes to source site)
+        if dry_run:
+            uuid_matching = True if uuid_matching is None else uuid_matching
+        else:
+            if uuid_matching is None:
+                uuid_matching = self.prompt_yes_no(
+                    "Assign UUIDs to source products missing one (for accurate product matching)?",
+                    default_yes=True,
+                )
+
+        # Removal of destination-only products (destructive - defaults to No)
+        if price_stock_only:
+            remove_orphans = False
+        elif dry_run:
+            remove_orphans = True if remove_orphans is None else remove_orphans
+        else:
+            if remove_orphans is None:
+                remove_orphans = self.prompt_yes_no(
+                    "Remove products on the destination that don't exist on the source?"
+                )
+
+        # Fetch source products and assign UUIDs BEFORE any destination changes,
+        # so all source products are tagged first and matching is reliable
+        with Progress() as progress:
+            task1 = progress.add_task("[cyan]Fetching products from source site...", total=None)
+            source_products = self.source_client.get_all_products()
+            progress.update(task1, completed=True)
+
+        uuid_assigned = 0
+        uuid_errors = []
+        if uuid_matching:
+            uuid_assigned, uuid_errors = self.assign_source_uuids(source_products, dry_run=dry_run)
+
+        # First writes to the destination start here (category sync)
         if price_stock_only:
             # This mode never touches categories/brands - skip mapping entirely
             category_map = {}
@@ -629,12 +901,8 @@ class ProductSync:
             else:
                 console.print("[dim]No brands found/feature not enabled - skipping brands[/dim]")
 
-        # Get products from both sites
+        # Fetch destination products (read-only) for comparison
         with Progress() as progress:
-            task1 = progress.add_task("[cyan]Fetching products from source site...", total=None)
-            source_products = self.source_client.get_all_products()
-            progress.update(task1, completed=True)
-
             task2 = progress.add_task("[cyan]Fetching products from destination site...", total=None)
             dest_products = self.destination_client.get_all_products()
             progress.update(task2, completed=True)
@@ -648,7 +916,9 @@ class ProductSync:
             'created': [],
             'updated': [],
             'skipped': [],
-            'errors': []
+            'removed': [],
+            'errors': uuid_errors,
+            'uuid_assigned': uuid_assigned,
         }
 
         # Create new products
@@ -771,6 +1041,40 @@ class ProductSync:
 
                     progress.advance(task)
 
+        # Remove destination products that no longer exist on the source
+        if comparison.get('to_delete'):
+            orphans = comparison['to_delete']
+            if remove_orphans:
+                console.print(f"\n[bold yellow]Removing {len(orphans)} products not in source:[/bold yellow]")
+                with Progress(
+                    TextColumn("[bold cyan]{task.description}"),
+                    BarColumn(),
+                    TextColumn("{task.completed}/{task.total} done"),
+                    console=console,
+                ) as progress:
+                    task = progress.add_task("Removing", total=len(orphans))
+                    for product in orphans:
+                        product_name = product.get('name', '(unnamed)')
+                        progress.update(task, description=f"Removing {product_name}")
+                        if not dry_run:
+                            try:
+                                self.destination_client.delete_product(product['id'])
+                                results['removed'].append(product)
+                                progress.console.print(f"  Removing: {product_name}... [green]✓[/green]")
+                            except Exception as e:
+                                progress.console.print(f"  Removing: {product_name}... [red]✗ Error: {str(e)}[/red]")
+                                results['errors'].append({
+                                    'product': product_name,
+                                    'error': str(e)
+                                })
+                        else:
+                            progress.console.print(f"  [dim]Would remove: {product_name}[/dim]")
+                        progress.advance(task)
+            else:
+                console.print(
+                    f"\n[dim]{len(orphans)} products on destination are not in source - left untouched[/dim]"
+                )
+
         # Display summary
         self.display_summary(results, dry_run)
 
@@ -790,6 +1094,9 @@ class ProductSync:
         table.add_row("Total in Destination", str(comparison['total_destination']))
         table.add_row("To Create", str(len(comparison['to_create'])))
         table.add_row("Already Exist", str(len(comparison['existing'])))
+        table.add_row("Matched by UUID", str(comparison.get('matched_by_uuid', 0)))
+        if comparison.get('to_delete'):
+            table.add_row("Extra on Destination", str(len(comparison['to_delete'])))
 
         console.print(table)
 
@@ -815,6 +1122,10 @@ class ProductSync:
         table.add_row("Products Created", str(len(results.get('created', []))))
         table.add_row("Products Updated", str(len(results.get('updated', []))))
         table.add_row("Skipped (no changes accepted)", str(len(results.get('skipped', []))))
+        if results.get('uuid_assigned'):
+            table.add_row("Source Products UUID-Tagged", str(results['uuid_assigned']))
+        if 'removed' in results:
+            table.add_row("Products Removed", str(len(results.get('removed', []))))
         table.add_row("Errors", str(len(results.get('errors', []))))
 
         console.print(table)

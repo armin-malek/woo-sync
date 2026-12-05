@@ -163,7 +163,9 @@ def product_sync(dry_run: bool, update_existing: bool, price_stock_only: bool = 
         console.print("[dim]This will also ensure categories are synced first so products map correctly.[/dim]")
     else:
         console.print("[dim]Only prices and stock of existing products will be updated - nothing else is touched.[/dim]")
-    if not dry_run and not confirm_action("This will modify the destination site. Continue?"):
+    if not dry_run and not confirm_action(
+        "This will modify the destination site (source may be tagged with UUIDs). Continue?"
+    ):
         console.print("[yellow]Cancelled.[/yellow]")
         return
     try:
