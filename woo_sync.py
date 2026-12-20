@@ -188,6 +188,117 @@ def product_menu():
 
 
 # ---------------------------------------------------------------------------
+# Taxonomy mirror handlers
+# ---------------------------------------------------------------------------
+
+def mirror_preview():
+    """Preview mirroring Site 1's taxonomy onto Site 2 (no writes)."""
+    try:
+        from taxonomy_mirror import TaxonomyMirror
+        TaxonomyMirror().preview()
+    except Exception as e:
+        console.print(f"[red]❌ Error: {str(e)}[/red]")
+
+
+def mirror_apply():
+    """Apply category names, slugs and parents from Site 1 to Site 2."""
+    console.print("[cyan]This mirrors Site 1 category names, slugs and parents onto Site 2.[/cyan]")
+    console.print("[dim]Destination-only categories are never modified.[/dim]")
+    if not confirm_action("This will modify the DESTINATION site taxonomy. Continue?"):
+        console.print("[yellow]Cancelled.[/yellow]")
+        return
+    try:
+        from taxonomy_mirror import TaxonomyMirror
+        TaxonomyMirror().apply_structure()
+    except Exception as e:
+        console.print(f"[red]❌ Error: {str(e)}[/red]")
+
+
+def mirror_cleanup():
+    """Remove legacy destination categories that no longer exist on Site 1."""
+    console.print("[cyan]This removes legacy categories from Site 2 that no longer exist on Site 1.[/cyan]")
+    console.print("[dim]Merged categories move their products to the target first; "
+                  "non-empty delete-only categories are skipped and reported.[/dim]")
+    if not confirm_action("This will DELETE categories on the DESTINATION site. Continue?"):
+        console.print("[yellow]Cancelled.[/yellow]")
+        return
+    try:
+        from taxonomy_mirror import TaxonomyMirror
+        TaxonomyMirror().cleanup_legacy()
+    except Exception as e:
+        console.print(f"[red]❌ Error: {str(e)}[/red]")
+
+
+def taxonomy_menu():
+    """Taxonomy mirror sub-menu."""
+    run_menu("Taxonomy Mirror (Site 1 → Site 2)", [
+        ("Preview Mirror (Dry Run)", mirror_preview),
+        ("Apply Structure (Names, Slugs, Parents)", mirror_apply),
+        ("Remove Legacy Categories (Safe)", mirror_cleanup),
+    ])
+
+
+# ---------------------------------------------------------------------------
+# Full sync handlers
+# ---------------------------------------------------------------------------
+
+def _full_sync_options():
+    """Collect the non-interactive options used by both preview and run."""
+    try:
+        offset = console.input(
+            "  Price offset for Site 2 (-15%, +20000, or 0 = same as source): "
+        ).strip() or "0"
+    except (EOFError, KeyboardInterrupt):
+        offset = "0"
+
+    remove_orphans = confirm_action("Delete Site 2 products that do not exist on Site 1?")
+
+    try:
+        answer = console.input(
+            "  Assign sync UUIDs to Site 1 products missing one? (Y/n): "
+        ).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        answer = "y"
+
+    return offset, remove_orphans, answer not in ("n", "no")
+
+
+def full_sync_preview():
+    """Preview the complete Site 1 → Site 2 synchronization."""
+    offset, remove_orphans, uuid_matching = _full_sync_options()
+    try:
+        from full_sync import FullSync
+        FullSync().preview(price_offset=offset, remove_orphans=remove_orphans,
+                           uuid_matching=uuid_matching)
+    except Exception as e:
+        console.print(f"[red]❌ Error: {str(e)}[/red]")
+
+
+def full_sync_run():
+    """Run taxonomy mirror, product sync and legacy cleanup in order."""
+    offset, remove_orphans, uuid_matching = _full_sync_options()
+    console.print("[cyan]This mirrors the taxonomy, syncs products/prices/stock and "
+                  "removes legacy categories on Site 2.[/cyan]")
+    if not confirm_action("This will modify the DESTINATION site. Continue?"):
+        console.print("[yellow]Cancelled.[/yellow]")
+        return
+    try:
+        from full_sync import FullSync
+        FullSync().run(price_offset=offset, remove_orphans=remove_orphans,
+                       uuid_matching=uuid_matching)
+    except Exception as e:
+        console.print(f"[red]❌ Error: {str(e)}[/red]")
+
+
+def full_sync_menu():
+    """Full sync sub-menu."""
+    run_menu("Full Sync (Site 1 → Site 2)", [
+        ("Preview Full Sync (Dry Run)", full_sync_preview),
+        ("Run Full Sync", full_sync_run),
+    ])
+
+
+# ---------------------------------------------------------------------------
 # Export handlers
 # ---------------------------------------------------------------------------
 
@@ -258,6 +369,8 @@ def main_menu():
     run_menu("Main Menu", [
         ("Category Sync", category_menu),
         ("Product Sync", product_menu),
+        ("Full Sync (Site 1 → Site 2)", full_sync_menu),
+        ("Taxonomy Mirror (Site 1 → Site 2)", taxonomy_menu),
         ("Export Data", export_menu),
         ("Site Information", site_info),
         ("Exit", lambda: sys.exit(0)),

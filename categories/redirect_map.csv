@@ -1,0 +1,63 @@
+﻿category_id,old_url,new_url,status,note
+415,/product-category/عسل/,/product-category/مواد-غذایی/صبحانه/عسل/,301,category
+418,/product-category/غلات-صبحانه/,/product-category/مواد-غذایی/صبحانه/غلات-صبحانه/,301,category
+455,/product-category/مربا/,/product-category/مواد-غذایی/صبحانه/مربا/,301,category
+472,/product-category/حلواشکری/,/product-category/مواد-غذایی/صبحانه/حلواشکری/,301,category
+485,/product-category/شکلات-صبحانه/,/product-category/مواد-غذایی/صبحانه/شکلات-صبحانه/,301,category
+538,/product-category/مراقبت-پوست-2/,/product-category/مراقبت-پوست/,301,category
+539,/product-category/مراقبت-پوست-2/مراقبتی-پوست/,/product-category/مراقبت-پوست/مراقبت-صورت/,301,category
+540,/product-category/مراقبت-پوست-2/مراقبتی-پوست/آبرسان-پوست/,/product-category/مراقبت-پوست/مراقبت-صورت/آبرسان-پوست/,301,category
+543,/product-category/مراقبت-پوست-2/آرایش-پاک-کن/,/product-category/مراقبت-پوست/مراقبت-صورت/آرایش-پاک-کن/,301,category
+548,/product-category/محصولات-ایرانی/,/product-category/مواد-غذایی/,301,deleted -> 541
+549,/product-category/محصولات-ایرانی/استحمام-محصولات-ایرانی/,/product-category/استحمام/,301,deleted -> 547
+557,/product-category/بهداشتی-و-شوینده/,/product-category/بهداشت-خانواده/,301,deleted -> 550
+558,/product-category/محصولات-کودک/بیسکویت-کودک/,/product-category/مواد-غذایی/صبحانه/کورن-فلکس/,301,deleted -> 618
+560,/product-category/بیسکویت-و-ویفر/,/product-category/مواد-غذایی/بیسکویت-و-کیک/,301,deleted -> 559
+562,/product-category/پاک-کننده-سطوح/,/product-category/بهداشت-خانه/پاک-کننده-سطوح/,301,category
+567,/product-category/محصولات-کودک/پوشک-بچه/,/product-category/محصولات-کودک/بهداشت-کودک/پوشک-بچه/,301,category
+572,/product-category/جرمگیر/,/product-category/بهداشت-خانه/پاک-کننده-سطوح/,301,deleted -> 562
+574,/product-category/محصولات-ایرانی/خانه/,/product-category/بهداشت-خانه/,301,deleted -> 553
+575,/product-category/محصولات-ایرانی/خانواده/,/product-category/بهداشت-خانواده/,301,deleted -> 550
+577,/product-category/خوشبو-کننده/,/product-category/بهداشت-خانواده/,301,deleted -> 550
+578,/product-category/دسته-بندی-نشده/,/product-category/uncategorized/,301,deleted -> 15
+582,/product-category/مراقبت-پوست-2/مراقبت-بدن/,/product-category/مراقبت-پوست/مراقبت-بدن/,301,category
+583,/product-category/مراقبت-پوست-2/مراقبت-بدن/روغن-بدن/,/product-category/مراقبت-پوست/مراقبت-بدن/روغن-بدن/,301,category
+585,/product-category/مواد-غذایی/روغن-ها/,/product-category/مواد-غذایی/روغن-خوراکی/,301,category
+586,/product-category/زناشویی/,/product-category/بهداشت-خانواده/زناشویی/,301,category
+587,/product-category/مواد-غذایی/زیتون/,/product-category/مواد-غذایی/روغن-خوراکی/,301,deleted -> 585
+592,/product-category/زناشویی/ژل-و-اسپری/,/product-category/بهداشت-خانواده/زناشویی/ژل-و-اسپری/,301,category
+594,/product-category/بهداشت-خانه/محصولات-لباسشویی/ژل-و-مایع-لباسشویی/,/product-category/بهداشت-خانه/محصولات-لباسشویی/مایع-لباسشویی/,301,category
+595,/product-category/محصولات-کودک/سرلاک-و-پوره/,/product-category/محصولات-کودک/غذای-مادر-و-کودک/سرلاک-و-پوره/,301,category
+600,/product-category/استحمام/شامپو-مو/,/product-category/مراقبت-مو/شامپو-مو/,301,category
+604,/product-category/شیشه-پاکن/,/product-category/بهداشت-خانه/پاک-کننده-سطوح/شیشه-پاکن/,301,category
+608,/product-category/مراقبت-پوست-2/مراقبتی-پوست/ضدآفتاب/,/product-category/مراقبت-پوست/مراقبت-صورت/ضدآفتاب/,301,category
+609,/product-category/غذای-مادر-و-کودک/,/product-category/محصولات-کودک/غذای-مادر-و-کودک/,301,category
+612,/product-category/قهوه-ترک/,/product-category/مواد-غذایی/قهوه/قهوه-ترک/,301,category
+613,/product-category/زناشویی/کاندوم/,/product-category/بهداشت-خانواده/زناشویی/کاندوم/,301,category
+614,/product-category/مراقبت-پوست-2/مراقبتی-پوست/کرم-مرطوب-کننده/,/product-category/مراقبت-پوست/مراقبت-صورت/کرم-مرطوب-کننده/,301,category
+616,/product-category/کمپوت-و-روغن/,/product-category/مواد-غذایی/کنسرو-و-کمپوت/,301,category
+617,/product-category/مواد-غذایی/کنسروجات/,/product-category/مواد-غذایی/مواد-اولیه-آشپزی/,301,category
+618,/product-category/مواد-غذایی/کورن-فلکس/,/product-category/مواد-غذایی/صبحانه/کورن-فلکس/,301,category
+621,/product-category/مراقبت-پوست-2/مراقبت-بدن/لوسیون-بدن/,/product-category/مراقبت-پوست/مراقبت-بدن/لوسیون-بدن/,301,category
+622,/product-category/لوله-بازکن/,/product-category/بهداشت-خانه/پاک-کننده-سطوح/لوله-بازکن/,301,category
+623,/product-category/مراقبت-پوست-2/مراقبتی-پوست/ماسک-صورت/,/product-category/مراقبت-پوست/مراقبت-صورت/ماسک-صورت/,301,category
+625,/product-category/مواد-غذایی/ماکارونی/,/product-category/مواد-غذایی/ماکارونی-و-نودل/,301,deleted -> 626
+626,/product-category/ماکارونی-و-نودل/,/product-category/مواد-غذایی/ماکارونی-و-نودل/,301,category
+627,/product-category/بهداشت-شخصی/,/product-category/بهداشت-خانواده/بهداشت-شخصی/مایع-دستشویی/,301,category
+628,/product-category/محصولات-ایرانی/مراقبت-پوست/,/product-category/مراقبت-پوست/,301,deleted -> 538
+629,/product-category/محصولات-ایرانی/مراقبت-مو-محصولات-ایرانی/,/product-category/مراقبت-مو/,301,deleted -> 545
+631,/product-category/معجون/,/product-category/مواد-غذایی/معجون/,301,category
+632,/product-category/بهداشت-خانه/محصولات-ظرفشویی/جرم-گیر-ظرفشویی/,/product-category/بهداشت-خانه/محصولات-ظرفشویی/مکمل-ظرفشویی/,301,category
+637,/product-category/استحمام/نرم-کننده-مو/,/product-category/مراقبت-مو/نرم-کننده-مو/,301,category
+641,/product-category/مراقبت-پوست-2/مراقبت-بدن/وازلین/,/product-category/مراقبت-پوست/مراقبت-بدن/وازلین/,301,category
+644,/product-category/سایر-قهوههای-فوری/,/product-category/مواد-غذایی/قهوه/قهوه-فوری/,301,category
+647,/product-category/فلفل/,/product-category/مواد-غذایی/ادویه-و-چاشنی/,301,deleted -> 544
+648,/product-category/شکلات-صبحانه-و-کرم-بیسکویت/,/product-category/مواد-غذایی/صبحانه/شکلات-صبحانه/,301,deleted -> 485
+649,/product-category/شوینده-ظروف/,/product-category/بهداشت-خانه/محصولات-ظرفشویی/,301,deleted -> 589
+651,/product-category/کرم-آبرسان-و-مرطوب-کننده/,/product-category/مراقبت-پوست/مراقبت-صورت/کرم-مرطوب-کننده/,301,deleted -> 614
+655,/product-category/تافی-و-آبنبات/,/product-category/مواد-غذایی/شکلات/,301,deleted -> 601
+667,/product-category/شکلات-تلخ/,/product-category/مواد-غذایی/شکلات/شکلات-تلخ/,301,category
+669,/product-category/شکلات-2/,/product-category/مواد-غذایی/شکلات/,301,deleted -> 601
+670,/product-category/قهوه-اسپرسو/,/product-category/مواد-غذایی/قهوه/قهوه-اسپرسو/,301,category
+671,/product-category/انواع-بار-و-تنقلات-مغذی/,/product-category/مواد-غذایی/تنقلات/انواع-بار-و-تنقلات-مغذی/,301,category
+672,/product-category/سایر-سسها/,/product-category/مواد-غذایی/سس/,301,category

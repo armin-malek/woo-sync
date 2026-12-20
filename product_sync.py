@@ -3,6 +3,7 @@ Product synchronization logic for moving products between WooCommerce sites.
 """
 import json
 import re
+from pathlib import Path
 from uuid import uuid4
 from typing import Dict, List, Optional, Tuple
 from rich.console import Console
@@ -26,23 +27,49 @@ class ProductSync:
     # Lookup maps
     # ------------------------------------------------------------------
 
+    def _load_saved_category_map(self) -> Dict[int, int]:
+        """Load the persistent source->destination category map written by the mirror.
+
+        Returns an empty dict when the map is missing or belongs to other sites.
+        """
+        path = Path(__file__).resolve().parent / "categories" / "category_id_map.json"
+        if not path.exists():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        if (data.get("source") != self.source_client.domain
+                or data.get("dest") != self.destination_client.domain):
+            return {}
+        return {int(k): int(v) for k, v in data.get("map", {}).items()}
+
     def build_category_map(self) -> Dict[int, int]:
         """
-        Map source category IDs to destination category IDs by slug/name.
-        
-        Returns:
-            Dictionary mapping source category ID -> destination category ID
+        Map source category IDs to destination category IDs.
+
+        The persistent mirror map is used first (it survives renames and slug
+        changes); categories missing from it fall back to slug/name matching.
         """
         source_cats = self.source_client.get_all_categories()
         dest_cats = self.destination_client.get_all_categories()
         dest_by_slug = {c.get('slug'): c for c in dest_cats}
         dest_by_name = {c.get('name', '').lower(): c for c in dest_cats}
+        dest_ids = {c['id'] for c in dest_cats}
+        saved = self._load_saved_category_map()
 
         mapping = {}
+        used = set()
         for sc in source_cats:
+            saved_id = saved.get(sc['id'])
+            if saved_id in dest_ids and saved_id not in used:
+                mapping[sc['id']] = saved_id
+                used.add(saved_id)
+                continue
             match = dest_by_slug.get(sc.get('slug')) or dest_by_name.get(sc.get('name', '').lower())
-            if match:
+            if match and match['id'] not in used:
                 mapping[sc['id']] = match['id']
+                used.add(match['id'])
         return mapping
 
     def build_brand_map(self) -> Dict[int, int]:
@@ -263,7 +290,10 @@ class ProductSync:
                 for c in source_product.get('categories', [])
                 if c['id'] in category_map
             ]
-            data['categories'] = mapped
+            # Never send an empty list when the source product does have
+            # categories - that would leave the destination product uncategorized.
+            if mapped or not source_product.get('categories'):
+                data['categories'] = mapped
 
         if diff['brands']:
             mapped = [
@@ -893,6 +923,25 @@ class ProductSync:
             console.print("\n[cyan]Building category mapping...[/cyan]")
             category_map = self.build_category_map()
             console.print(f"[green]✓ Mapped {len(category_map)} categories[/green]")
+
+            used_categories = {
+                c["id"] for p in source_products for c in p.get("categories", [])
+            }
+            missing_categories = sorted(used_categories - set(category_map))
+            if missing_categories:
+                names = {c["id"]: c["name"] for c in self.source_client.get_all_categories()}
+                details = ", ".join(
+                    f'{cid} ({names.get(cid, "?")})' for cid in missing_categories
+                )
+                console.print(
+                    f"[red]❌ {len(missing_categories)} source categories have no destination "
+                    f"mapping: {details}[/red]"
+                )
+                console.print(
+                    "[yellow]Run Taxonomy Mirror → Apply Structure first, then retry. "
+                    "Nothing was written to destination products.[/yellow]"
+                )
+                return {"error": "unmapped categories", "missing": missing_categories}
 
             console.print("[cyan]Building brand mapping...[/cyan]")
             brand_map = self.build_brand_map()

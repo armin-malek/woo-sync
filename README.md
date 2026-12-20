@@ -70,6 +70,43 @@ python woo_sync.py compare
 python woo_sync.py export --filename my_categories.json
 ```
 
+### One-shot full sync
+
+**Main menu → Full Sync (Site 1 → Site 2)** runs everything in the safe order:
+
+1. Taxonomy mirror — creates/renames/re-slugs/reparents categories and writes
+   `categories/category_id_map.json` + `categories/redirect_map_site2.csv`.
+2. Product sync — creates/updates products, prices, stock, images and meta using
+   the persisted ID map (it refuses to run with unmapped categories).
+3. Legacy cleanup — deletes Site 2 categories that no longer exist on Site 1,
+   plus duplicate categories created by an earlier additive sync. Merged
+   categories move their products to the mapped target first; non-empty
+   delete-only categories are skipped and reported.
+4. Verification table — missing categories, name/slug/parent mismatches,
+   products without a category, and destination-only categories.
+
+Choose **Preview Full Sync** first: it runs every stage as a dry run.
+Options asked once: price offset for Site 2 (default `0` = same prices), whether
+to delete Site 2 products that don't exist on Site 1 (default No), and whether
+to tag Site 1 products with sync UUIDs (default Yes).
+
+### Mirror the taxonomy to Site 2
+
+The destination site's category tree can be made to match Site 1 (names, slugs,
+parents, legacy cleanup) instead of only adding missing categories:
+
+1. Run `python woo_sync.py` → **Taxonomy Mirror (Site 1 → Site 2)**.
+2. **Preview Mirror** — shows every create, rename, slug and parent change.
+3. **Apply Structure** — writes the changes and stores
+   `categories/category_id_map.json` plus `categories/redirect_map_site2.csv`.
+4. Run **Product Sync** — it now uses the persisted ID map, so renames cannot
+   create duplicate categories, and it refuses to run if any category is unmapped.
+5. **Remove Legacy Categories** — deletes Site 2 categories that no longer exist
+   on Site 1. Merged categories move their products to the configured target
+   (`categories/mirror_config.json`); non-empty delete-only categories are skipped.
+
+Destination-only categories are never modified or deleted.
+
 ### Sync categories (main command):
 ```bash
 # Dry run - show what would be done without making changes
