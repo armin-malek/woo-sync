@@ -1,4 +1,4 @@
-"""Mirror the Site 1 product-category taxonomy onto Site 2.
+"""Mirror the source site's product-category taxonomy onto a destination site.
 
 The plain sync is additive: it matches categories by name/slug and only creates
 missing ones, so renames, slug changes, reparenting and deletions never reach the
@@ -29,14 +29,13 @@ from rich.table import Table
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
-from woocommerce_client import WooCommerceClient  # noqa: E402
+from woocommerce_client import WooCommerceClient, client_for  # noqa: E402
+from sync_paths import load_pair_map, redirect_map_path, save_pair_map  # noqa: E402
 
 console = Console()
 
 CATEGORIES_DIR = ROOT / "categories"
-MAP_PATH = CATEGORIES_DIR / "category_id_map.json"
 CONFIG_PATH = CATEGORIES_DIR / "mirror_config.json"
-REDIRECT_PATH = CATEGORIES_DIR / "redirect_map_site2.csv"
 TMP_SLUG = "__sync_tmp__"
 
 
@@ -49,12 +48,13 @@ def category_slug(cat: Dict) -> str:
 
 
 class TaxonomyMirror:
-    """Mirror source taxonomy onto the destination site."""
+    """Mirror a source taxonomy onto a destination site."""
 
-    def __init__(self):
-        self.source = WooCommerceClient(1)
-        self.dest = WooCommerceClient(2)
-        # The destination host is slower; give reads/writes more headroom.
+    def __init__(self, source=None, destination=None):
+        # Defaults (IDs 1 and 2) preserve the original two-site behaviour.
+        self.source = client_for(source if source is not None else 1)
+        self.dest = client_for(destination if destination is not None else 2)
+        # The destination host may be slower; give reads/writes more headroom.
         self.source.api.timeout = 60
         self.dest.api.timeout = 60
         self.legacy = self._load_legacy()
@@ -124,11 +124,8 @@ class TaxonomyMirror:
         return {"merge_targets": {}}
 
     def _load_saved_map(self) -> Optional[Dict]:
-        if not MAP_PATH.exists():
-            return None
-        try:
-            data = json.loads(MAP_PATH.read_text(encoding="utf-8"))
-        except Exception:
+        data = load_pair_map(self.source.site, self.dest.site)
+        if not data:
             return None
         if data.get("source") != self.source.domain or data.get("dest") != self.dest.domain:
             return None
@@ -285,8 +282,8 @@ class TaxonomyMirror:
             "config": self.config, "duplicates": duplicates,
         }
 
-    @staticmethod
-    def _print_plan(plan: Dict) -> None:
+    def _print_plan(self, plan: Dict) -> None:
+        dest_name = self.dest.site_name
         mapping = plan["mapping"]
         changes = plan["changes"]
         creates = plan["creates"]
@@ -298,7 +295,7 @@ class TaxonomyMirror:
                       f"To create: {len(creates)} | Legacy to remove: {len(tombstones)}")
 
         if creates:
-            table = Table(title="Categories to create on Site 2")
+            table = Table(title=f"Categories to create on {dest_name}")
             table.add_column("Source ID", style="cyan")
             table.add_column("Name", style="green")
             for c in creates:
@@ -307,7 +304,7 @@ class TaxonomyMirror:
 
         shown = 0
         if changes:
-            table = Table(title=f"Categories to update on Site 2 ({len(changes)})")
+            table = Table(title=f"Categories to update on {dest_name} ({len(changes)})")
             table.add_column("Src ID", style="cyan")
             table.add_column("Dest ID", style="cyan")
             table.add_column("Name change")
@@ -631,6 +628,7 @@ class TaxonomyMirror:
             new = self._path(new_slugs, new_parents, target_dest)
             rows.append([did, old, new, "301", f"duplicate of source {sid}"])
 
+        REDIRECT_PATH = redirect_map_path(self.source.site, self.dest.site)
         REDIRECT_PATH.parent.mkdir(parents=True, exist_ok=True)
         with open(REDIRECT_PATH, "w", encoding="utf-8-sig", newline="") as fh:
             writer = csv.writer(fh)
@@ -648,7 +646,7 @@ class TaxonomyMirror:
             "tombstones": {str(k): v for k, v in sorted(tombstones.items())},
             "duplicates": {str(k): v for k, v in sorted((duplicates or {}).items())},
         }
-        MAP_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        save_pair_map(self.source.site, self.dest.site, payload)
 
     def _verify(self, src: List[Dict], src_by_id: Dict[int, Dict], mapping: Dict[int, int]) -> None:
         dst = self._fetch(self.dest, "products/categories")

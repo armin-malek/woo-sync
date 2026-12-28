@@ -1,34 +1,31 @@
 """
 WooCommerce API client for interacting with WooCommerce sites.
 """
-import os
-from woocommerce import API
-from dotenv import load_dotenv
+from typing import Union
 
-# Load environment variables
-load_dotenv()
+from woocommerce import API
+
+from sites_db import Site, SitesDB, resolve_site
+
 
 class WooCommerceClient:
-    """Client for interacting with WooCommerce API."""
-    
-    def __init__(self, site_number: int):
+    """Client for interacting with a WooCommerce site stored in sites.db."""
+
+    def __init__(self, site: Union[Site, int, str]):
         """
-        Initialize WooCommerce client for a specific site.
-        
+        Initialize the WooCommerce client for a configured site.
+
         Args:
-            site_number: 1 or 2 to select which site to connect to
+            site: Site object, site ID, site name or domain from sites.db
         """
-        if site_number not in [1, 2]:
-            raise ValueError("site_number must be 1 or 2")
-            
-        self.site_number = site_number
-        self.domain = os.getenv(f"SITE_{site_number}_DOMAIN")
-        self.consumer_key = os.getenv(f"SITE_{site_number}_CONSUMER_KEY")
-        self.consumer_secret = os.getenv(f"SITE_{site_number}_CONSUMER_SECRET")
-        
-        if not all([self.domain, self.consumer_key, self.consumer_secret]):
-            raise ValueError(f"Missing environment variables for SITE_{site_number}")
-        
+        resolved = resolve_site(site)
+        self.site = resolved
+        self.site_id = resolved.id
+        self.site_name = resolved.name
+        self.domain = resolved.domain
+        self.consumer_key = resolved.consumer_key
+        self.consumer_secret = resolved.consumer_secret
+
         self.api = API(
             url=self.domain,
             consumer_key=self.consumer_key,
@@ -36,7 +33,7 @@ class WooCommerceClient:
             version="wc/v3",
             timeout=30
         )
-    
+
     def get_categories(self, per_page=100, page=1):
         """
         Get product categories from WooCommerce.
@@ -218,21 +215,58 @@ class WooCommerceClient:
         page = 1
         params = {"status": status}
         params.update(filters)
+        page_size = int(params.get("per_page", 100))
         
         while True:
             products = self.get_products(page=page, **params)
             if not products:
                 break
-                
+
+            products = self._repair_meta_data(products, page, params)
             all_products.extend(products)
             
             # Check if we got fewer items than requested (end of data)
-            if len(products) < 100:
+            if len(products) < page_size:
                 break
                 
             page += 1
         
         return all_products
+
+    @staticmethod
+    def _meta_data_is_malformed(products):
+        """True when WooCommerce returned broken meta entries (e.g. ``{}``)."""
+        for product in products:
+            meta = product.get('meta_data') or []
+            if any(
+                not isinstance(item, dict) or not item.get('key')
+                for item in meta
+            ):
+                return True
+        return False
+
+    def _repair_meta_data(self, products, page, params):
+        """
+        Some products make WooCommerce blank out meta_data for an entire
+        collection response. Re-requesting only ``id,meta_data`` returns the
+        correct metadata for every product on that page.
+        """
+        if not self._meta_data_is_malformed(products):
+            return products
+        meta_params = dict(params)
+        meta_params.pop("page", None)
+        meta_params["_fields"] = "id,meta_data"
+        meta_products = self.get_products(page=page, **meta_params)
+        meta_by_id = {
+            p.get('id'): p.get('meta_data') or []
+            for p in meta_products
+            if p.get('id') is not None
+        }
+        for product in products:
+            repaired = meta_by_id.get(product.get('id'))
+            if repaired is not None:
+                product['meta_data'] = repaired
+        return products
     
     def create_product(self, product_data):
         """
@@ -298,3 +332,12 @@ class WooCommerceClient:
             return response.status_code == 200
         except Exception:
             return False
+
+
+def client_for(site: Union[Site, int, str, WooCommerceClient], db: SitesDB = None) -> WooCommerceClient:
+    """Return a WooCommerceClient for a Site, site reference or an existing client."""
+    if isinstance(site, WooCommerceClient):
+        return site
+    if site is None:
+        raise ValueError("A site is required (pass a site name, ID or Site object)")
+    return WooCommerceClient(resolve_site(site, db=db) if not isinstance(site, Site) else site)

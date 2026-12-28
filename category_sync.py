@@ -7,17 +7,30 @@ from rich.console import Console
 from rich.table import Table
 from rich.progress import Progress, BarColumn, TextColumn
 
-from woocommerce_client import WooCommerceClient
+from woocommerce_client import WooCommerceClient, client_for
 
 console = Console()
 
 class CategorySync:
     """Handle synchronization of categories between two WooCommerce sites."""
     
-    def __init__(self):
-        """Initialize the category sync with both site clients."""
-        self.source_client = WooCommerceClient(1)
-        self.destination_client = WooCommerceClient(2)
+    def __init__(self, source=None, destination=None):
+        """Initialize the category sync with the source and destination sites.
+
+        Defaults to sites with IDs 1 and 2 (the original two-site setup). The
+        destination client is resolved lazily so export-only use can omit it.
+        """
+        self.source_client = client_for(source if source is not None else 1)
+        self._destination = destination
+        self._destination_client = None
+
+    @property
+    def destination_client(self) -> WooCommerceClient:
+        if self._destination_client is None:
+            self._destination_client = client_for(
+                self._destination if self._destination is not None else 2
+            )
+        return self._destination_client
         
     def compare_categories(self, source_categories: List[Dict], dest_categories: List[Dict]) -> Dict:
         """

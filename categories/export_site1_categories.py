@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """
-Export all product categories from Site 1 to a JSON file.
+Export all product categories from a configured site to a JSON file.
+
+The site is selected from sites.db by name or ID (see sites_cli.py list).
 
 Run from anywhere:
     python categories/export_site1_categories.py
-    python categories/export_site1_categories.py --output categories/my_export.json
+    python categories/export_site1_categories.py --site mrkhareji
+    python categories/export_site1_categories.py --site 2 --output categories/my_export.json
 """
 import argparse
 import json
@@ -18,6 +21,7 @@ PROJECT_ROOT = CATEGORIES_DIR.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from woocommerce_client import WooCommerceClient  # noqa: E402
+from sites_db import SitesDB  # noqa: E402
 
 PER_PAGE = 100
 
@@ -71,12 +75,12 @@ def fetch_all_categories(client: WooCommerceClient) -> list:
     return categories
 
 
-def export_categories(output_path: Path) -> tuple:
-    """Fetch every product category from Site 1 and write it to output_path."""
-    client = WooCommerceClient(1)
+def export_categories(output_path: Path, site) -> tuple:
+    """Fetch every product category from the given site and write it to output_path."""
+    client = WooCommerceClient(site)
 
     if not client.test_connection():
-        raise RuntimeError(f"Cannot reach Site 1 API at {client.domain}")
+        raise RuntimeError(f"Cannot reach {client.site_name} API at {client.domain}")
 
     categories = fetch_all_categories(client)
 
@@ -94,17 +98,27 @@ def export_categories(output_path: Path) -> tuple:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Export all Site 1 product categories to JSON.")
+    parser = argparse.ArgumentParser(description="Export all product categories from a configured site to JSON.")
+    parser.add_argument(
+        "--site",
+        default=None,
+        help="Site name or ID from sites.db (default: first configured site)",
+    )
     parser.add_argument(
         "--output",
         type=Path,
-        default=CATEGORIES_DIR / "site_1_categories.json",
-        help="Output JSON path (default: categories/site_1_categories.json)",
+        default=None,
+        help="Output JSON path (default: categories/<site>_categories.json)",
     )
     args = parser.parse_args()
 
     try:
-        categories, output_path = export_categories(args.output)
+        db = SitesDB()
+        site = db.require(args.site) if args.site else (db.list()[0] if db.count() else None)
+        if site is None:
+            raise RuntimeError("No sites configured. Add one with: python sites_cli.py add ...")
+        output_path = args.output or (CATEGORIES_DIR / f"{site.name}_categories.json")
+        categories, output_path = export_categories(output_path, site)
     except Exception as e:
         print(f"Export failed: {e}")
         return 1
@@ -113,7 +127,7 @@ def main() -> int:
     top_level = sum(1 for c in categories if not c.get("parent"))
     orphans = [c for c in categories if c.get("parent") and c["parent"] not in ids]
 
-    print(f"Exported {len(categories)} categories ({top_level} top-level) from Site 1")
+    print(f"Exported {len(categories)} categories ({top_level} top-level) from {site.name} ({site.domain})")
     print(f"Saved to {output_path}")
     if orphans:
         print(

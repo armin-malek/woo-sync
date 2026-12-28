@@ -3,25 +3,38 @@ Product synchronization logic for moving products between WooCommerce sites.
 """
 import json
 import re
-from pathlib import Path
 from uuid import uuid4
 from typing import Dict, List, Optional, Tuple
 from rich.console import Console
 from rich.table import Table
 from rich.progress import Progress, BarColumn, TextColumn
 
-from woocommerce_client import WooCommerceClient
+from woocommerce_client import WooCommerceClient, client_for
 from category_sync import CategorySync
+from sync_paths import load_pair_map
 
 console = Console()
 
 class ProductSync:
     """Handle synchronization of products between two WooCommerce sites."""
 
-    def __init__(self):
-        """Initialize the product sync with both site clients."""
-        self.source_client = WooCommerceClient(1)
-        self.destination_client = WooCommerceClient(2)
+    def __init__(self, source=None, destination=None):
+        """Initialize the product sync with the source and destination sites.
+
+        Defaults to sites with IDs 1 and 2 (the original two-site setup). The
+        destination client is resolved lazily so export-only use can omit it.
+        """
+        self.source_client = client_for(source if source is not None else 1)
+        self._destination = destination
+        self._destination_client = None
+
+    @property
+    def destination_client(self) -> WooCommerceClient:
+        if self._destination_client is None:
+            self._destination_client = client_for(
+                self._destination if self._destination is not None else 2
+            )
+        return self._destination_client
 
     # ------------------------------------------------------------------
     # Lookup maps
@@ -32,12 +45,8 @@ class ProductSync:
 
         Returns an empty dict when the map is missing or belongs to other sites.
         """
-        path = Path(__file__).resolve().parent / "categories" / "category_id_map.json"
-        if not path.exists():
-            return {}
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
+        data = load_pair_map(self.source_client.site, self.destination_client.site)
+        if not data:
             return {}
         if (data.get("source") != self.source_client.domain
                 or data.get("dest") != self.destination_client.domain):
@@ -116,6 +125,14 @@ class ProductSync:
                 attributes.append(attr_data)
         return attributes
 
+    @staticmethod
+    def _meta_items(meta_data) -> List[Dict]:
+        """Return only usable meta entries (WooCommerce may return empty dicts)."""
+        return [
+            m for m in (meta_data or [])
+            if isinstance(m, dict) and m.get('key')
+        ]
+
     def build_meta_data(self, source_product: Dict, dest_product: Optional[Dict] = None) -> List[Dict]:
         """
         Build meta_data payload for create/update.
@@ -125,16 +142,19 @@ class ProductSync:
         than duplicated.
         """
         source_metas = {
-            m['key']: m['value']
-            for m in source_product.get('meta_data', [])
-            if not str(m.get('key', '')).startswith('_')
+            m['key']: m.get('value')
+            for m in self._meta_items(source_product.get('meta_data'))
+            if not str(m['key']).startswith('_')
             and not self.is_volatile_meta(m['key'])
         }
 
         if dest_product is None:
             return [{'key': k, 'value': v} for k, v in source_metas.items()]
 
-        dest_meta_ids = {m['key']: m.get('id') for m in dest_product.get('meta_data', [])}
+        dest_meta_ids = {
+            m['key']: m.get('id')
+            for m in self._meta_items(dest_product.get('meta_data'))
+        }
 
         meta_data = []
         for key, value in source_metas.items():
@@ -376,7 +396,7 @@ class ProductSync:
     @classmethod
     def get_product_uuid(cls, product: Dict) -> Optional[str]:
         """Return the sync UUID meta value for a product, if present."""
-        for m in product.get('meta_data', []):
+        for m in cls._meta_items(product.get('meta_data')):
             if m.get('key') == cls.UUID_META_KEY:
                 value = m.get('value')
                 return str(value) if value not in (None, '') else None
@@ -656,13 +676,15 @@ class ProductSync:
 
         # Meta data (non-internal keys only, volatile per-site state excluded)
         source_metas = {
-            m['key']: m['value'] for m in source_product.get('meta_data', [])
-            if not str(m.get('key', '')).startswith('_')
+            m['key']: m.get('value')
+            for m in self._meta_items(source_product.get('meta_data'))
+            if not str(m['key']).startswith('_')
             and not self.is_volatile_meta(m['key'])
         }
         dest_metas = {
-            m['key']: m['value'] for m in dest_product.get('meta_data', [])
-            if not str(m.get('key', '')).startswith('_')
+            m['key']: m.get('value')
+            for m in self._meta_items(dest_product.get('meta_data'))
+            if not str(m['key']).startswith('_')
             and not self.is_volatile_meta(m['key'])
         }
         if source_metas != dest_metas:
@@ -918,7 +940,9 @@ class ProductSync:
             # Optionally sync categories first so category mapping is complete
             if sync_categories_first:
                 console.print("\n[cyan]Ensuring categories exist on destination...[/cyan]")
-                CategorySync().sync_categories(dry_run=dry_run, update_existing=False)
+                CategorySync(self.source_client, self.destination_client).sync_categories(
+                    dry_run=dry_run, update_existing=False
+                )
 
             console.print("\n[cyan]Building category mapping...[/cyan]")
             category_map = self.build_category_map()
@@ -1225,7 +1249,7 @@ class ProductSync:
                 'attributes': product.get('attributes', []),
                 'meta_data': [
                     {k: m[k] for k in ('key', 'value') if k in m}
-                    for m in product.get('meta_data', [])
+                    for m in self._meta_items(product.get('meta_data'))
                     if not str(m.get('key', '')).startswith('_')
                 ]
             })

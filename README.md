@@ -1,16 +1,19 @@
-# WooCommerce Category Sync CLI
+# WooCommerce Sync Suite
 
-A Python CLI tool to synchronize product categories between two WooCommerce sites.
+A Python CLI tool to synchronize products and categories between WooCommerce sites.
+Sites are stored in a local SQLite database (`sites.db`); any configured site can be
+the source and one or more sites can be selected as destinations.
 
 ## Features
 
-- ✅ Sync product categories from Site 1 to Site 2
-- ✅ Dry run mode to preview changes
-- ✅ Update existing categories with source data
-- ✅ Export categories to JSON file
-- ✅ Compare categories between sites
+- ✅ Manage sites in a local database (`sites_cli.py` or the interactive Manage Sites menu)
+- ✅ Sync categories and products from one source to one or **multiple destinations**
+- ✅ Dry-run previews for every operation
+- ✅ Taxonomy mirror (names, slugs, parents, legacy cleanup, per-pair redirect maps)
+- ✅ One-shot full sync mode
+- ✅ Export categories/products to JSON
 - ✅ Test API connections
-- ✅ Beautiful console output with rich formatting
+- ✅ Rich console output
 
 ## Installation
 
@@ -23,122 +26,107 @@ pip install -r requirements.txt
 
 ## Configuration
 
-Edit the `.env` file with your WooCommerce API credentials:
+Sites live in `sites.db` (gitignored — it contains API credentials). Add them with
+the CLI:
 
-```env
-SITE_1_DOMAIN="https://your-source-site.com"
-SITE_1_CONSUMER_KEY="your_consumer_key_here"
-SITE_1_CONSUMER_SECRET="your_consumer_secret_here"
-SITE_2_DOMAIN="https://your-destination-site.com"
-SITE_2_CONSUMER_KEY="your_consumer_key_here"
-SITE_2_CONSUMER_SECRET="your_consumer_secret_here"
+```bash
+python sites_cli.py add mrkhareji \
+  --domain https://mrkhareji.ir \
+  --key ck_xxxxxxxx \
+  --secret cs_xxxxxxxx
+
+python sites_cli.py list          # list sites (add --test to check connectivity)
+python sites_cli.py show mrkhareji
+python sites_cli.py update mrkhareji --domain https://new.example.ir
+python sites_cli.py remove mrkhareji
+python sites_cli.py test          # test connectivity for all sites
 ```
+
+If `sites.db` does not exist yet, it is created automatically and seeded once from
+the legacy `.env` (`SITE_1_*`, `SITE_2_*`). You can also import an `.env` manually
+with `python sites_cli.py import-env`. After that, `.env` is no longer used for
+sync operations.
 
 **Note:** Make sure your WooCommerce API keys have read/write permissions for products/categories.
 
 ## Usage
 
-### Show help and available commands:
+Start the interactive menu:
+
 ```bash
-python woo_sync.py --help
+python woo_sync.py
 ```
 
-### Show site information and test connections:
-```bash
-python woo_sync.py info
-```
+Sites are managed in **Manage Sites** (list/test, add, update, remove, import from
+`.env`). Every sync operation asks you to pick:
 
-### Test connection to a specific site:
-```bash
-python woo_sync.py test-connection --site 1
-python woo_sync.py test-connection --site 2
-```
+1. **Source site** — one site from the database.
+2. **Destination site(s)** — one or more other sites (`1`, `1,3`, `1-3`, or `all`).
 
-### List categories from a site:
-```bash
-python woo_sync.py list-categories --site 1
-python woo_sync.py list-categories --site 2
-```
+Each destination is processed independently, so a failure on one destination does
+not stop the others. When more than one destination is selected, a summary table
+is printed at the end.
 
-### Compare categories between sites:
-```bash
-python woo_sync.py compare
-```
+## One-shot full sync
 
-### Export categories from Site 1 to JSON:
-```bash
-python woo_sync.py export --filename my_categories.json
-```
-
-### One-shot full sync
-
-**Main menu → Full Sync (Site 1 → Site 2)** runs everything in the safe order:
+**Main menu → Full Sync** runs everything for every selected destination in the
+safe order:
 
 1. Taxonomy mirror — creates/renames/re-slugs/reparents categories and writes
-   `categories/category_id_map.json` + `categories/redirect_map_site2.csv`.
+   `categories/maps/<source>__<destination>.json` +
+   `categories/maps/<source>__<destination>_redirects.csv`.
 2. Product sync — creates/updates products, prices, stock, images and meta using
    the persisted ID map (it refuses to run with unmapped categories).
-3. Legacy cleanup — deletes Site 2 categories that no longer exist on Site 1,
-   plus duplicate categories created by an earlier additive sync. Merged
+3. Legacy cleanup — deletes destination categories that no longer exist on the
+   source, plus duplicate categories created by an earlier additive sync. Merged
    categories move their products to the mapped target first; non-empty
    delete-only categories are skipped and reported.
 4. Verification table — missing categories, name/slug/parent mismatches,
    products without a category, and destination-only categories.
 
-Choose **Preview Full Sync** first: it runs every stage as a dry run.
-Options asked once: price offset for Site 2 (default `0` = same prices), whether
-to delete Site 2 products that don't exist on Site 1 (default No), and whether
-to tag Site 1 products with sync UUIDs (default Yes).
+Choose **Preview Full Sync** first: it runs every stage as a dry run for all
+selected destinations. Options asked once for the whole run: a **separate price
+offset per destination** (default `0` = same prices), whether to delete
+destination products that don't exist on the source (default No), and whether to
+tag source products with sync UUIDs (default Yes).
 
-### Mirror the taxonomy to Site 2
+### Mirror the taxonomy only
 
-The destination site's category tree can be made to match Site 1 (names, slugs,
-parents, legacy cleanup) instead of only adding missing categories:
+**Main menu → Taxonomy Mirror** applies names, slugs, parents and legacy cleanup
+to the selected destinations without touching products:
 
-1. Run `python woo_sync.py` → **Taxonomy Mirror (Site 1 → Site 2)**.
-2. **Preview Mirror** — shows every create, rename, slug and parent change.
-3. **Apply Structure** — writes the changes and stores
-   `categories/category_id_map.json` plus `categories/redirect_map_site2.csv`.
-4. Run **Product Sync** — it now uses the persisted ID map, so renames cannot
-   create duplicate categories, and it refuses to run if any category is unmapped.
-5. **Remove Legacy Categories** — deletes Site 2 categories that no longer exist
-   on Site 1. Merged categories move their products to the configured target
-   (`categories/mirror_config.json`); non-empty delete-only categories are skipped.
+1. **Preview Mirror** — shows every create, rename, slug and parent change.
+2. **Apply Structure** — writes the changes and the per-pair ID/redirect maps.
+3. **Remove Legacy Categories** — deletes destination categories that no longer
+   exist on the source. Merged categories move their products to the configured
+   target (`categories/mirror_config.json`); non-empty delete-only categories
+   are skipped and reported.
 
 Destination-only categories are never modified or deleted.
 
-### Sync categories (main command):
-```bash
-# Dry run - show what would be done without making changes
-python woo_sync.py sync --dry-run
+### Other menus
 
-# Actual sync - create new categories
-python woo_sync.py sync
+- **Category Sync** — compare / preview / sync / update categories per destination.
+- **Product Sync** — compare / preview / sync products, or update prices + stock only.
+  When several destinations are selected, the price offset is asked once per destination.
+- **Export Data** — select a site and export categories or products to JSON.
+- **Manage Sites** — list/test, add, update, remove, import from `.env`.
 
-# Sync and update existing categories
-python woo_sync.py sync --update-existing
+## Data files
 
-# Dry run with updates
-python woo_sync.py sync --dry-run --update-existing
-```
-
-## How It Works
-
-1. **Source Site (Site 1)**: `https://niniyeto.ir`
-2. **Destination Site (Site 2)**: `https://mrkhareji.ir`
-
-The tool:
-1. Fetches all categories from both sites
-2. Compares categories by name and slug
-3. Creates categories that exist in Site 1 but not in Site 2
-4. Optionally updates existing categories with description and display settings from Site 1
-5. Provides detailed output of what was changed
+| File | Purpose |
+|---|---|
+| `sites.db` | Site credentials (gitignored, seeded from `.env` on first run) |
+| `categories/maps/<src>__<dst>.json` | Per-pair category ID map, tombstones, duplicates |
+| `categories/maps/<src>__<dst>_redirects.csv` | Per-pair redirect map for changed URLs |
+| `categories/mirror_config.json` | Legacy merge targets for taxonomy cleanup |
 
 ## Safety Features
 
 - **Dry Run Mode**: Preview changes before applying them
-- **No Deletion**: The tool only creates/updates categories, never deletes
-- **Error Handling**: Errors are caught and displayed without stopping the entire process
+- **Safe Deletion**: Categories are only deleted when empty; merged categories move products first
+- **Per-destination isolation**: A failure on one destination is reported and the others continue
+- **No uncategorized products**: Product/category mapping is validated before writes
 - **Connection Testing**: Verifies API connections before proceeding
 
 ## Development
@@ -146,39 +134,43 @@ The tool:
 ### Project Structure
 ```
 woo-sync/
-├── .env                    # API credentials (keep secret!)
-├── requirements.txt        # Python dependencies
-├── woo_sync.py            # Main CLI script
-├── woocommerce_client.py  # WooCommerce API client
-├── category_sync.py       # Category synchronization logic
-└── README.md             # This file
+├── .env                    # Legacy site credentials (optional after migration)
+├── sites.db                # Sites database (gitignored)
+├── sites_db.py             # SQLite site store + .env import
+├── sites_cli.py            # CLI to manage sites
+├── woocommerce_client.py   # WooCommerce API client (resolves site from DB)
+├── category_sync.py        # Category synchronization logic
+├── product_sync.py         # Product synchronization logic
+├── taxonomy_mirror.py      # Full taxonomy mirror + legacy cleanup
+├── full_sync.py            # One-shot full sync (mirror → products → cleanup → verify)
+├── sync_paths.py           # Per source/destination artifact paths
+├── woo_sync.py             # Interactive menu CLI
+└── README.md
 ```
 
 ### Adding New Features
 To extend this tool:
 
-1. Add new commands to `woo_sync.py`
-2. Extend `WooCommerceClient` class for additional API endpoints
-3. Update `CategorySync` class for new synchronization logic
+1. Add new menu entries/handlers to `woo_sync.py`
+2. Extend `WooCommerceClient` for additional API endpoints
+3. Update `CategorySync`/`ProductSync` for new synchronization logic
+4. Use `client_for(site)` to resolve a `Site`, site ID/name or existing client
 
 ## Troubleshooting
 
 ### Common Issues
 
-1. **Connection Failed**: Check your API credentials and make sure they have correct permissions
+1. **Connection Failed**: Check your API credentials and make sure they have correct permissions (`python sites_cli.py test`)
 2. **SSL Certificate Issues**: Some WooCommerce sites might have SSL issues. You may need to disable SSL verification in development (not recommended for production)
-3. **Rate Limiting**: WooCommerce API has rate limits. If you have many categories, the tool handles pagination automatically
-4. **Missing Categories**: Ensure your WooCommerce site has the REST API enabled and categories endpoint is accessible
-
-### Debug Mode
-For debugging, you can add `--verbose` flag to see more detailed output (implement as needed).
+3. **Rate Limiting**: WooCommerce API has rate limits. Pagination is handled automatically
+4. **Missing Sites**: Run `python sites_cli.py list`; if the DB is empty import `.env` with `python sites_cli.py import-env`
 
 ## Security Notes
 
-- Keep your `.env` file secure and never commit it to version control
+- `sites.db` contains API credentials and is listed in `.gitignore` — never commit it
+- Keep `.env` secure as well; it is no longer used once the DB is seeded
 - Use read-only API keys if you only need to export data
 - Regularly rotate your API keys
-- The `.env` file is included in `.gitignore` by default
 
 ## License
 

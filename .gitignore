@@ -3,6 +3,14 @@
 .env.local
 .env.*.local
 
+# Site database (contains API credentials)
+sites.db
+sites.db-journal
+sites.db-wal
+sites.db-shm
+*.sqlite
+*.sqlite3
+
 # Python
 __pycache__/
 *.py[cod]
