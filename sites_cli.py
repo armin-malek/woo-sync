@@ -3,9 +3,9 @@
 
 Examples:
     python sites_cli.py list
-    python sites_cli.py add mrkhareji --domain https://mrkhareji.ir --key ck_... --secret cs_...
+    python sites_cli.py add shop1 --domain https://shop1.example.com --key ck_... --secret cs_...
     python sites_cli.py test
-    python sites_cli.py update mrkhareji --domain https://new-domain.ir
+    python sites_cli.py update shop1 --domain https://new-domain.example.com
     python sites_cli.py remove old-site
     python sites_cli.py import-env
 """

@@ -6,7 +6,7 @@ The site is selected from sites.db by name or ID (see sites_cli.py list).
 
 Run from anywhere:
     python categories/export_site1_categories.py
-    python categories/export_site1_categories.py --site mrkhareji
+    python categories/export_site1_categories.py --site shop1
     python categories/export_site1_categories.py --site 2 --output categories/my_export.json
 """
 import argparse

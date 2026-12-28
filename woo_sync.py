@@ -7,8 +7,11 @@ Sites are stored in sites.db (manage them with sites_cli.py or the Manage Sites
 menu). Any configured site can be the source and one or more sites can be
 selected as destinations.
 """
+import json
 import sys
 from typing import List, Optional
+
+import click
 
 from rich.console import Console
 from rich.panel import Panel
@@ -273,8 +276,8 @@ def sites_list():
 def sites_add():
     """Add a site to the database."""
     try:
-        name = console.input("  Site name (e.g. mrkhareji): ").strip()
-        domain = console.input("  Domain (e.g. https://mrkhareji.ir): ").strip()
+        name = console.input("  Site name (e.g. shop1): ").strip()
+        domain = console.input("  Domain (e.g. https://shop1.example.com): ").strip()
         key = console.input("  Consumer key: ").strip()
         secret = console.input("  Consumer secret: ").strip()
     except (EOFError, KeyboardInterrupt):
@@ -728,8 +731,814 @@ def main_menu():
     ])
 
 
-if __name__ == '__main__':
+# ---------------------------------------------------------------------------
+# Non-interactive CLI (all menu actions as terminal commands)
+# ---------------------------------------------------------------------------
+# Machine-friendly conventions:
+#   * exit code 0 = success, 1 = operation failed, 2 = usage/confirmation error
+#   * --json prints a single JSON document to stdout; all human logs go to stderr
+#   * commands that modify sites require --yes (never prompt)
+
+def _configure_output(as_json: bool) -> None:
+    """In --json mode route all rich output to stderr so stdout is pure JSON."""
+    if not as_json:
+        return
+    global console
+    import category_sync as _category_sync
+    import full_sync as _full_sync
+    import product_sync as _product_sync
+    import taxonomy_mirror as _taxonomy_mirror
+
+    stderr_console = Console(stderr=True)
+    console = stderr_console
+    for module in (_category_sync, _product_sync, _taxonomy_mirror, _full_sync):
+        module.console = stderr_console
+
+
+def _run_cli(as_json: bool, fn) -> None:
+    """Run a CLI action, print JSON when requested, and map failures to exit codes."""
+    _configure_output(as_json)
     try:
-        main_menu()
-    except KeyboardInterrupt:
-        console.print("\n[yellow]Goodbye![/yellow]")
+        data = fn()
+    except (click.ClickException, click.UsageError, SystemExit):
+        raise
+    except Exception as exc:
+        if as_json:
+            click.echo(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, default=str))
+        else:
+            console.print(f"[red]❌ Error: {exc}[/red]")
+        raise SystemExit(1)
+
+    failed = data.get("failed") if isinstance(data, dict) else None
+    ok = not failed
+    if as_json:
+        payload = {"ok": ok}
+        payload.update(data if isinstance(data, dict) else {"result": data})
+        click.echo(json.dumps(payload, ensure_ascii=False, default=str, indent=2))
+    if not ok:
+        raise SystemExit(1)
+    return data
+
+
+def _require_yes(yes: bool, what: str) -> None:
+    if not yes:
+        raise click.UsageError(f"'{what}' modifies sites; re-run with --yes to confirm.")
+
+
+def _parse_site_tokens(tokens) -> List[str]:
+    parts: List[str] = []
+    for token in tokens or ():
+        for part in str(token).split(","):
+            part = part.strip()
+            if part:
+                parts.append(part)
+    return parts
+
+
+def _resolve_pair(source_ref: str, dest_tokens) -> tuple:
+    """Resolve a source site and one or more destination sites from CLI args."""
+    db = _sites_db()
+    source = db.require(source_ref)
+    dests: List[Site] = []
+    seen = set()
+    for token in _parse_site_tokens(dest_tokens):
+        if token.lower() in ("all", "*"):
+            candidates = [s for s in db.list() if s.id != source.id]
+        else:
+            candidates = [db.require(token)]
+        for site in candidates:
+            if site.id == source.id:
+                raise click.UsageError(f"Destination '{site.name}' is the same as the source")
+            if site.id not in seen:
+                seen.add(site.id)
+                dests.append(site)
+    if not dests:
+        raise click.UsageError("At least one destination is required (use -d NAME[,NAME...] or -d all)")
+    return source, dests
+
+
+def _parse_dest_offsets(entries) -> List[tuple]:
+    parsed = []
+    for entry in entries or ():
+        if "=" not in entry:
+            raise click.UsageError(f"Invalid --dest-offset '{entry}', expected DEST=OFFSET")
+        key, value = entry.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise click.UsageError(f"Invalid --dest-offset '{entry}', expected DEST=OFFSET")
+        try:
+            ProductSync.parse_price_offset(value.strip())
+        except ValueError as exc:
+            raise click.UsageError(f"Invalid price offset for '{key}': {exc}")
+        parsed.append((key, value.strip()))
+    return parsed
+
+
+def _resolve_offsets(source: Site, dests: List[Site], price_offset: str,
+                     dest_offset_entries) -> dict:
+    """Return {destination_site_id: raw offset expression} validated up front."""
+    try:
+        ProductSync.parse_price_offset(price_offset)
+    except ValueError as exc:
+        raise click.UsageError(f"Invalid --price-offset: {exc}")
+    overrides = _parse_dest_offsets(dest_offset_entries)
+    resolved = {}
+    for dest in dests:
+        value = price_offset
+        keys = {dest.name.lower(), str(dest.id), dest.domain.lower()}
+        for key, override in overrides:
+            if key.lower() in keys:
+                value = override
+        resolved[dest.id] = value
+    return resolved
+
+
+def _execute_per_dest(source: Site, dests: List[Site], action, label: str) -> tuple:
+    """Run action(dest) for each destination, isolating failures. Returns (results, failed)."""
+    results = {}
+    failed: List[str] = []
+    for dest in dests:
+        console.print(f"\n[bold]── {label}: {source.name} → {dest.name} ({dest.domain}) ──[/bold]")
+        try:
+            result = action(dest)
+            if isinstance(result, dict) and result.get("error"):
+                raise RuntimeError(str(result["error"]))
+            results[dest.name] = result
+        except Exception as exc:
+            results[dest.name] = {"error": str(exc)}
+            failed.append(dest.name)
+            console.print(f"[red]❌ {dest.name}: {exc}[/red]")
+    if len(dests) > 1:
+        table = Table(title=f"{label} summary")
+        table.add_column("Destination", style="cyan")
+        table.add_column("Result", style="green")
+        for name, result in results.items():
+            if isinstance(result, dict) and result.get("error"):
+                table.add_row(name, f"[red]failed: {result['error']}[/red]")
+            else:
+                table.add_row(name, "[green]done[/green]")
+        console.print(table)
+    return results, failed
+
+
+def _cat_compare_summary(comparison: dict) -> dict:
+    return {
+        "total_source": comparison["total_source"],
+        "total_destination": comparison["total_destination"],
+        "to_create": [
+            {"id": c.get("id"), "name": c.get("name"), "slug": c.get("slug"),
+             "parent": c.get("parent", 0)}
+            for c in comparison["to_create"]
+        ],
+        "existing": len(comparison["existing"]),
+    }
+
+
+def _cat_sync_summary(result: dict) -> dict:
+    summary = {
+        "created": len(result.get("created", [])),
+        "updated": len(result.get("updated", [])),
+        "errors": result.get("errors", []),
+    }
+    compared = result.get("compared")
+    if isinstance(compared, dict):
+        summary["compared"] = {
+            "total_source": compared.get("total_source"),
+            "total_destination": compared.get("total_destination"),
+            "to_create_count": len(compared.get("to_create", [])),
+            "to_create": [
+                {"id": c.get("id"), "name": c.get("name"), "slug": c.get("slug")}
+                for c in compared.get("to_create", [])
+            ],
+            "existing": len(compared.get("existing", [])),
+        }
+    return summary
+
+
+def _prod_compare_summary(comparison: dict) -> dict:
+    return {
+        "total_source": comparison["total_source"],
+        "total_destination": comparison["total_destination"],
+        "matched_by_uuid": comparison.get("matched_by_uuid", 0),
+        "to_create": [
+            {"id": p.get("id"), "name": p.get("name"), "sku": p.get("sku")}
+            for p in comparison["to_create"]
+        ],
+        "existing": len(comparison["existing"]),
+        "to_delete": [
+            {"id": p.get("id"), "name": p.get("name"), "sku": p.get("sku")}
+            for p in comparison.get("to_delete", [])
+        ],
+    }
+
+
+def _prod_sync_summary(result: dict) -> dict:
+    summary = {
+        "created": len(result.get("created", [])),
+        "updated": len(result.get("updated", [])),
+        "skipped": len(result.get("skipped", [])),
+        "removed": len(result.get("removed", [])),
+        "uuid_assigned": result.get("uuid_assigned", 0),
+        "errors": result.get("errors", []),
+    }
+    compared = result.get("compared")
+    if isinstance(compared, dict):
+        summary["compared"] = {
+            "total_source": compared.get("total_source"),
+            "total_destination": compared.get("total_destination"),
+            "matched_by_uuid": compared.get("matched_by_uuid"),
+            "to_create_count": len(compared.get("to_create", [])),
+            "to_create": [
+                {"id": p.get("id"), "name": p.get("name"), "sku": p.get("sku")}
+                for p in compared.get("to_create", [])
+            ],
+            "existing": len(compared.get("existing", [])),
+            "to_delete_count": len(compared.get("to_delete", [])),
+            "to_delete": [
+                {"id": p.get("id"), "name": p.get("name"), "sku": p.get("sku")}
+                for p in compared.get("to_delete", [])
+            ],
+        }
+    return summary
+
+
+@click.group(context_settings={"help_option_names": ["-h", "--help"]})
+def cli():
+    """Non-interactive WooCommerce Sync Suite CLI.
+
+    Run without arguments for the interactive menu. Sites are referenced by
+    name, numeric ID, or domain. Modifying commands require --yes.
+    """
+
+
+# --- sites management -------------------------------------------------------
+
+@cli.group()
+def sites():
+    """Manage sites stored in sites.db."""
+
+
+@sites.command("list")
+@click.option("--test", is_flag=True, help="Test connectivity to every site.")
+@click.option("--json", "as_json", is_flag=True, help="Print machine-readable JSON.")
+def cli_sites_list(test, as_json):
+    """List configured sites."""
+    def run():
+        db = _sites_db()
+        sites_ = db.list()
+        if not sites_:
+            console.print("[yellow]No sites configured yet.[/yellow]")
+            return {"sites": []}
+        console.print(_site_choices_table(sites_, "Configured sites"))
+        out = []
+        for site in sites_:
+            entry = {
+                "id": site.id, "name": site.name, "domain": site.domain,
+                "masked_key": site.masked_key(), "masked_secret": site.masked_secret(),
+            }
+            if test:
+                try:
+                    ok = WooCommerceClient(site).test_connection()
+                    entry["connected"] = bool(ok)
+                    entry["status"] = "connected" if ok else "failed"
+                except Exception as exc:
+                    entry["connected"] = False
+                    entry["status"] = f"error: {exc}"
+                console.print(f"  {site.name}: {entry['status']}")
+            out.append(entry)
+        return {"sites": out}
+
+    _run_cli(as_json, run)
+
+
+@sites.command("add")
+@click.argument("name")
+@click.option("--domain", required=True, help="Site base URL, e.g. https://example.com")
+@click.option("--key", "consumer_key", required=True, help="WooCommerce consumer key")
+@click.option("--secret", "consumer_secret", required=True, help="WooCommerce consumer secret")
+@click.option("--json", "as_json", is_flag=True, help="Print machine-readable JSON.")
+def cli_sites_add(name, domain, consumer_key, consumer_secret, as_json):
+    """Add a site to the database."""
+    def run():
+        site = _sites_db().add(name, domain, consumer_key, consumer_secret)
+        console.print(f"[green]✓ Added[/green] {site.name} ({site.domain}) with id {site.id}")
+        return {"site": {"id": site.id, "name": site.name, "domain": site.domain}}
+
+    _run_cli(as_json, run)
+
+
+@sites.command("update")
+@click.argument("name")
+@click.option("--name", "new_name", default=None, help="New site name")
+@click.option("--domain", default=None, help="New domain")
+@click.option("--key", "consumer_key", default=None, help="New consumer key")
+@click.option("--secret", "consumer_secret", default=None, help="New consumer secret")
+@click.option("--json", "as_json", is_flag=True, help="Print machine-readable JSON.")
+def cli_sites_update(name, new_name, domain, consumer_key, consumer_secret, as_json):
+    """Update an existing site (blank options keep current values)."""
+    def run():
+        site = _sites_db().update(name, new_name, domain, consumer_key, consumer_secret)
+        console.print(f"[green]✓ Updated[/green] {site.name} ({site.domain})")
+        return {"site": {"id": site.id, "name": site.name, "domain": site.domain}}
+
+    _run_cli(as_json, run)
+
+
+@sites.command("remove")
+@click.argument("name")
+@click.option("--yes", is_flag=True, help="Confirm removal (required).")
+@click.option("--json", "as_json", is_flag=True, help="Print machine-readable JSON.")
+def cli_sites_remove(name, yes, as_json):
+    """Remove a site from the database."""
+    def run():
+        _require_yes(yes, "sites remove")
+        site = _sites_db().remove(name)
+        console.print(f"[green]✓ Removed[/green] {site.name}")
+        return {"removed": {"id": site.id, "name": site.name, "domain": site.domain}}
+
+    _run_cli(as_json, run)
+
+
+@sites.command("test")
+@click.argument("name", required=False)
+@click.option("--json", "as_json", is_flag=True, help="Print machine-readable JSON.")
+def cli_sites_test(name, as_json):
+    """Test API connectivity for one or all sites."""
+    def run():
+        db = _sites_db()
+        sites_ = [db.require(name)] if name else db.list()
+        out = {}
+        for site in sites_:
+            try:
+                ok = WooCommerceClient(site).test_connection()
+                status = "connected" if ok else "failed"
+            except Exception as exc:
+                ok = False
+                status = f"error: {exc}"
+            console.print(f"  {site.name} ({site.domain}): {status}")
+            out[site.name] = {"connected": bool(ok), "status": status}
+        failed_names = [n for n, v in out.items() if not v["connected"]]
+        return {"sites": out, "failed": failed_names}
+
+    _run_cli(as_json, run)
+
+
+@sites.command("import-env")
+@click.option("--file", "env_file", type=click.Path(exists=True, dir_okay=False), default=None,
+              help="Path to a .env file (default: project .env)")
+@click.option("--json", "as_json", is_flag=True, help="Print machine-readable JSON.")
+def cli_sites_import_env(env_file, as_json):
+    """Import sites from a legacy .env file."""
+    def run():
+        path = env_file or DEFAULT_ENV_PATH
+        if not path.exists():
+            raise FileNotFoundError(f".env not found at {path}")
+        added = _sites_db().import_from_env(path)
+        for site in added:
+            console.print(f"[green]✓ Imported[/green] {site.name} ({site.domain})")
+        if not added:
+            console.print("[yellow]No new sites were imported.[/yellow]")
+        return {"imported": [{"id": s.id, "name": s.name, "domain": s.domain} for s in added]}
+
+    _run_cli(as_json, run)
+
+
+# --- categories -------------------------------------------------------------
+
+@cli.group()
+def categories():
+    """Category comparison and sync."""
+
+
+@categories.command("compare")
+@click.option("-s", "--source", required=True, help="Source site name, ID or domain.")
+@click.option("-d", "--dest", "dests", required=True, multiple=True,
+              help="Destination site(s); repeat or comma-separate, or 'all'.")
+@click.option("--json", "as_json", is_flag=True, help="Print machine-readable JSON.")
+def cli_categories_compare(source, dests, as_json):
+    """Compare categories between source and destination(s)."""
+    def run():
+        src, targets = _resolve_pair(source, dests)
+        console.print("[cyan]Fetching categories...[/cyan]")
+        source_cats = WooCommerceClient(src).get_all_categories()
+        results, failed = _execute_per_dest(
+            src, targets,
+            lambda d: _cat_compare_summary(_compare_and_display_categories(src, source_cats, d)),
+            "Category compare",
+        )
+        return {"source": src.name, "destinations": results, "failed": failed}
+
+    _run_cli(as_json, run)
+
+
+def _compare_and_display_categories(source: Site, source_cats, dest: Site) -> dict:
+    sync_tool = CategorySync(source, dest)
+    dest_cats = sync_tool.destination_client.get_all_categories()
+    comparison = sync_tool.compare_categories(source_cats, dest_cats)
+    sync_tool.display_comparison(comparison)
+    return comparison
+
+
+@categories.command("preview")
+@click.option("-s", "--source", required=True, help="Source site name, ID or domain.")
+@click.option("-d", "--dest", "dests", required=True, multiple=True,
+              help="Destination site(s); repeat or comma-separate, or 'all'.")
+@click.option("--json", "as_json", is_flag=True, help="Print machine-readable JSON.")
+def cli_categories_preview(source, dests, as_json):
+    """Preview a category sync (dry run, no changes written)."""
+    def run():
+        src, targets = _resolve_pair(source, dests)
+        results, failed = _execute_per_dest(
+            src, targets,
+            lambda d: _cat_sync_summary(CategorySync(src, d).sync_categories(
+                dry_run=True, update_existing=False)),
+            "Category sync preview",
+        )
+        return {"source": src.name, "destinations": results, "failed": failed}
+
+    _run_cli(as_json, run)
+
+
+@categories.command("sync")
+@click.option("-s", "--source", required=True, help="Source site name, ID or domain.")
+@click.option("-d", "--dest", "dests", required=True, multiple=True,
+              help="Destination site(s); repeat or comma-separate, or 'all'.")
+@click.option("--update", "update_existing", is_flag=True,
+              help="Also update existing categories (default: create new only).")
+@click.option("--yes", is_flag=True, help="Confirm modification of destinations (required).")
+@click.option("--json", "as_json", is_flag=True, help="Print machine-readable JSON.")
+def cli_categories_sync(source, dests, update_existing, yes, as_json):
+    """Create (and optionally update) categories on destination(s)."""
+    def run():
+        _require_yes(yes, "categories sync")
+        src, targets = _resolve_pair(source, dests)
+        results, failed = _execute_per_dest(
+            src, targets,
+            lambda d: _cat_sync_summary(CategorySync(src, d).sync_categories(
+                dry_run=False, update_existing=update_existing)),
+            "Category sync",
+        )
+        return {"source": src.name, "destinations": results, "failed": failed}
+
+    _run_cli(as_json, run)
+
+
+# --- products ---------------------------------------------------------------
+
+@cli.group()
+def products():
+    """Product comparison and sync."""
+
+
+@products.command("compare")
+@click.option("-s", "--source", required=True, help="Source site name, ID or domain.")
+@click.option("-d", "--dest", "dests", required=True, multiple=True,
+              help="Destination site(s); repeat or comma-separate, or 'all'.")
+@click.option("--json", "as_json", is_flag=True, help="Print machine-readable JSON.")
+def cli_products_compare(source, dests, as_json):
+    """Compare products between source and destination(s)."""
+    def run():
+        src, targets = _resolve_pair(source, dests)
+        console.print("[cyan]Fetching products...[/cyan]")
+        source_prods = WooCommerceClient(src).get_all_products()
+        results, failed = _execute_per_dest(
+            src, targets,
+            lambda d: _prod_compare_summary(_compare_and_display_products(src, source_prods, d)),
+            "Product compare",
+        )
+        return {"source": src.name, "destinations": results, "failed": failed}
+
+    _run_cli(as_json, run)
+
+
+def _compare_and_display_products(source: Site, source_prods, dest: Site) -> dict:
+    sync_tool = ProductSync(source, dest)
+    dest_prods = sync_tool.destination_client.get_all_products()
+    comparison = sync_tool.compare_products(source_prods, dest_prods)
+    sync_tool.display_comparison(comparison)
+    return comparison
+
+
+@products.command("preview")
+@click.option("-s", "--source", required=True, help="Source site name, ID or domain.")
+@click.option("-d", "--dest", "dests", required=True, multiple=True,
+              help="Destination site(s); repeat or comma-separate, or 'all'.")
+@click.option("--price-offset", default="0", show_default=True,
+              help="Offset applied to every destination, e.g. -15% or +20000.")
+@click.option("--dest-offset", "dest_offsets", multiple=True,
+              help="Per-destination override, e.g. shop2=-15%. Repeatable.")
+@click.option("--remove-orphans/--keep-orphans", default=True, show_default=True,
+              help="Include destination-only products in the preview.")
+@click.option("--uuid-matching/--no-uuid-matching", default=True, show_default=True,
+              help="Tag source products with sync UUIDs when missing.")
+@click.option("--json", "as_json", is_flag=True, help="Print machine-readable JSON.")
+def cli_products_preview(source, dests, price_offset, dest_offsets,
+                         remove_orphans, uuid_matching, as_json):
+    """Preview a product sync (dry run, no changes written)."""
+    def run():
+        src, targets = _resolve_pair(source, dests)
+        offsets = _resolve_offsets(src, targets, price_offset, dest_offsets)
+        results, failed = _execute_per_dest(
+            src, targets,
+            lambda d: _prod_sync_summary(ProductSync(src, d).sync_products(
+                dry_run=True, update_existing=False, sync_price=True, sync_stock=True,
+                price_offset=offsets[d.id], uuid_matching=uuid_matching,
+                remove_orphans=remove_orphans)),
+            "Product sync preview",
+        )
+        return {"source": src.name, "destinations": results, "failed": failed,
+                "price_offsets": {str(k): v for k, v in offsets.items()}}
+
+    _run_cli(as_json, run)
+
+
+@products.command("sync")
+@click.option("-s", "--source", required=True, help="Source site name, ID or domain.")
+@click.option("-d", "--dest", "dests", required=True, multiple=True,
+              help="Destination site(s); repeat or comma-separate, or 'all'.")
+@click.option("--update", "update_existing", is_flag=True,
+              help="Also update existing products (default: create new only).")
+@click.option("--sync-price/--no-sync-price", default=True, show_default=True,
+              help="Sync product prices.")
+@click.option("--sync-stock/--no-sync-stock", default=True, show_default=True,
+              help="Sync product stock status and quantity.")
+@click.option("--uuid-matching/--no-uuid-matching", default=True, show_default=True,
+              help="Tag source products with sync UUIDs when missing.")
+@click.option("--remove-orphans/--keep-orphans", default=False, show_default=True,
+              help="Delete destination products missing from the source.")
+@click.option("--price-offset", default="0", show_default=True,
+              help="Offset applied to every destination, e.g. -15% or +20000.")
+@click.option("--dest-offset", "dest_offsets", multiple=True,
+              help="Per-destination override, e.g. shop2=-15%. Repeatable.")
+@click.option("--yes", is_flag=True, help="Confirm modification of destinations (required).")
+@click.option("--json", "as_json", is_flag=True, help="Print machine-readable JSON.")
+def cli_products_sync(source, dests, update_existing, sync_price, sync_stock,
+                      uuid_matching, remove_orphans, price_offset, dest_offsets,
+                      yes, as_json):
+    """Sync products from source to destination(s)."""
+    def run():
+        _require_yes(yes, "products sync")
+        src, targets = _resolve_pair(source, dests)
+        offsets = _resolve_offsets(src, targets, price_offset, dest_offsets)
+        results, failed = _execute_per_dest(
+            src, targets,
+            lambda d: _prod_sync_summary(ProductSync(src, d).sync_products(
+                dry_run=False, update_existing=update_existing,
+                sync_price=sync_price, sync_stock=sync_stock,
+                price_offset=offsets[d.id], uuid_matching=uuid_matching,
+                remove_orphans=remove_orphans)),
+            "Product sync",
+        )
+        return {"source": src.name, "destinations": results, "failed": failed,
+                "price_offsets": {str(k): v for k, v in offsets.items()}}
+
+    _run_cli(as_json, run)
+
+
+@products.command("price-stock")
+@click.option("-s", "--source", required=True, help="Source site name, ID or domain.")
+@click.option("-d", "--dest", "dests", required=True, multiple=True,
+              help="Destination site(s); repeat or comma-separate, or 'all'.")
+@click.option("--uuid-matching/--no-uuid-matching", default=True, show_default=True,
+              help="Tag source products with sync UUIDs when missing.")
+@click.option("--price-offset", default="0", show_default=True,
+              help="Offset applied to every destination, e.g. -15% or +20000.")
+@click.option("--dest-offset", "dest_offsets", multiple=True,
+              help="Per-destination override, e.g. shop2=-15%. Repeatable.")
+@click.option("--yes", is_flag=True, help="Confirm modification of destinations (required).")
+@click.option("--json", "as_json", is_flag=True, help="Print machine-readable JSON.")
+def cli_products_price_stock(source, dests, uuid_matching, price_offset,
+                             dest_offsets, yes, as_json):
+    """Sync only prices and stock of existing products (nothing else touched)."""
+    def run():
+        _require_yes(yes, "products price-stock")
+        src, targets = _resolve_pair(source, dests)
+        offsets = _resolve_offsets(src, targets, price_offset, dest_offsets)
+        results, failed = _execute_per_dest(
+            src, targets,
+            lambda d: _prod_sync_summary(ProductSync(src, d).sync_products(
+                dry_run=False, update_existing=True, sync_price=True, sync_stock=True,
+                price_offset=offsets[d.id], price_stock_only=True,
+                uuid_matching=uuid_matching, remove_orphans=False)),
+            "Price + stock sync",
+        )
+        return {"source": src.name, "destinations": results, "failed": failed,
+                "price_offsets": {str(k): v for k, v in offsets.items()}}
+
+    _run_cli(as_json, run)
+
+
+# --- taxonomy mirror --------------------------------------------------------
+
+@cli.group()
+def mirror():
+    """Taxonomy mirror (names, slugs, parents, legacy cleanup)."""
+
+
+@mirror.command("preview")
+@click.option("-s", "--source", required=True, help="Source site name, ID or domain.")
+@click.option("-d", "--dest", "dests", required=True, multiple=True,
+              help="Destination site(s); repeat or comma-separate, or 'all'.")
+@click.option("--json", "as_json", is_flag=True, help="Print machine-readable JSON.")
+def cli_mirror_preview(source, dests, as_json):
+    """Preview mirroring the source taxonomy (no writes)."""
+    def run():
+        from taxonomy_mirror import TaxonomyMirror
+        src, targets = _resolve_pair(source, dests)
+        results, failed = _execute_per_dest(
+            src, targets,
+            lambda d: _mirror_do(TaxonomyMirror(src, d), "preview"),
+            "Taxonomy mirror preview",
+        )
+        return {"source": src.name, "destinations": results, "failed": failed}
+
+    _run_cli(as_json, run)
+
+
+def _mirror_do(mirror_obj, action: str) -> dict:
+    if action == "preview":
+        mirror_obj.preview()
+    elif action == "apply":
+        mirror_obj.apply_structure()
+    elif action == "cleanup":
+        mirror_obj.cleanup_legacy()
+    else:
+        raise ValueError(action)
+    return {"status": action}
+
+
+@mirror.command("apply")
+@click.option("-s", "--source", required=True, help="Source site name, ID or domain.")
+@click.option("-d", "--dest", "dests", required=True, multiple=True,
+              help="Destination site(s); repeat or comma-separate, or 'all'.")
+@click.option("--yes", is_flag=True, help="Confirm modification of destinations (required).")
+@click.option("--json", "as_json", is_flag=True, help="Print machine-readable JSON.")
+def cli_mirror_apply(source, dests, yes, as_json):
+    """Apply category names, slugs and parents to destination(s)."""
+    def run():
+        _require_yes(yes, "mirror apply")
+        from taxonomy_mirror import TaxonomyMirror
+        src, targets = _resolve_pair(source, dests)
+        results, failed = _execute_per_dest(
+            src, targets,
+            lambda d: _mirror_do(TaxonomyMirror(src, d), "apply"),
+            "Taxonomy mirror apply",
+        )
+        return {"source": src.name, "destinations": results, "failed": failed}
+
+    _run_cli(as_json, run)
+
+
+@mirror.command("cleanup")
+@click.option("-s", "--source", required=True, help="Source site name, ID or domain.")
+@click.option("-d", "--dest", "dests", required=True, multiple=True,
+              help="Destination site(s); repeat or comma-separate, or 'all'.")
+@click.option("--yes", is_flag=True, help="Confirm deletion on destinations (required).")
+@click.option("--json", "as_json", is_flag=True, help="Print machine-readable JSON.")
+def cli_mirror_cleanup(source, dests, yes, as_json):
+    """Remove legacy destination categories that no longer exist on the source."""
+    def run():
+        _require_yes(yes, "mirror cleanup")
+        from taxonomy_mirror import TaxonomyMirror
+        src, targets = _resolve_pair(source, dests)
+        results, failed = _execute_per_dest(
+            src, targets,
+            lambda d: _mirror_do(TaxonomyMirror(src, d), "cleanup"),
+            "Taxonomy mirror cleanup",
+        )
+        return {"source": src.name, "destinations": results, "failed": failed}
+
+    _run_cli(as_json, run)
+
+
+# --- full sync --------------------------------------------------------------
+
+@cli.group("full-sync")
+def full_sync_group():
+    """One-shot full sync (mirror -> products -> cleanup -> verify)."""
+
+
+@full_sync_group.command("preview")
+@click.option("-s", "--source", required=True, help="Source site name, ID or domain.")
+@click.option("-d", "--dest", "dests", required=True, multiple=True,
+              help="Destination site(s); repeat or comma-separate, or 'all'.")
+@click.option("--price-offset", default="0", show_default=True,
+              help="Offset applied to every destination, e.g. -15% or +20000.")
+@click.option("--dest-offset", "dest_offsets", multiple=True,
+              help="Per-destination override, e.g. shop2=-15%. Repeatable.")
+@click.option("--remove-orphans/--keep-orphans", default=False, show_default=True,
+              help="Include deletion of destination-only products.")
+@click.option("--uuid-matching/--no-uuid-matching", default=True, show_default=True,
+              help="Tag source products with sync UUIDs when missing.")
+@click.option("--json", "as_json", is_flag=True, help="Print machine-readable JSON.")
+def cli_full_sync_preview(source, dests, price_offset, dest_offsets,
+                          remove_orphans, uuid_matching, as_json):
+    """Preview the complete synchronization to destination(s)."""
+    def run():
+        from full_sync import FullSync
+        src, targets = _resolve_pair(source, dests)
+        offsets = _resolve_offsets(src, targets, price_offset, dest_offsets)
+        outcome = FullSync(src, targets).preview(
+            price_offsets={k: str(v) for k, v in offsets.items()},
+            remove_orphans=remove_orphans,
+            uuid_matching=uuid_matching,
+        )
+        return {
+            "source": src.name,
+            "succeeded": outcome.get("succeeded", []),
+            "failed": [name for name, _ in outcome.get("failed", [])],
+            "errors": {name: err for name, err in outcome.get("failed", [])},
+            "price_offsets": {str(k): v for k, v in offsets.items()},
+        }
+
+    _run_cli(as_json, run)
+
+
+@full_sync_group.command("run")
+@click.option("-s", "--source", required=True, help="Source site name, ID or domain.")
+@click.option("-d", "--dest", "dests", required=True, multiple=True,
+              help="Destination site(s); repeat or comma-separate, or 'all'.")
+@click.option("--price-offset", default="0", show_default=True,
+              help="Offset applied to every destination, e.g. -15% or +20000.")
+@click.option("--dest-offset", "dest_offsets", multiple=True,
+              help="Per-destination override, e.g. shop2=-15%. Repeatable.")
+@click.option("--remove-orphans/--keep-orphans", default=False, show_default=True,
+              help="Delete destination products missing from the source.")
+@click.option("--uuid-matching/--no-uuid-matching", default=True, show_default=True,
+              help="Tag source products with sync UUIDs when missing.")
+@click.option("--yes", is_flag=True, help="Confirm modification of destinations (required).")
+@click.option("--json", "as_json", is_flag=True, help="Print machine-readable JSON.")
+def cli_full_sync_run(source, dests, price_offset, dest_offsets,
+                      remove_orphans, uuid_matching, yes, as_json):
+    """Run mirror, product sync, legacy cleanup and verification in order."""
+    def run():
+        _require_yes(yes, "full-sync run")
+        from full_sync import FullSync
+        src, targets = _resolve_pair(source, dests)
+        offsets = _resolve_offsets(src, targets, price_offset, dest_offsets)
+        outcome = FullSync(src, targets).run(
+            price_offsets={k: str(v) for k, v in offsets.items()},
+            remove_orphans=remove_orphans,
+            uuid_matching=uuid_matching,
+        )
+        return {
+            "source": src.name,
+            "succeeded": outcome.get("succeeded", []),
+            "failed": [name for name, _ in outcome.get("failed", [])],
+            "errors": {name: err for name, err in outcome.get("failed", [])},
+            "price_offsets": {str(k): v for k, v in offsets.items()},
+        }
+
+    _run_cli(as_json, run)
+
+
+# --- export -----------------------------------------------------------------
+
+@cli.group("export")
+def export_group():
+    """Export site data to JSON files."""
+
+
+@export_group.command("categories")
+@click.option("-s", "--source", required=True, help="Source site name, ID or domain.")
+@click.option("-o", "--output", default=None,
+              help="Output file (default: <site>_categories.json).")
+@click.option("--json", "as_json", is_flag=True, help="Print machine-readable JSON.")
+def cli_export_categories(source, output, as_json):
+    """Export categories from a site to a JSON file."""
+    def run():
+        from sites_db import resolve_site
+        site = resolve_site(source)
+        filename = output or f"{site.name}_categories.json"
+        data = CategorySync(site).export_categories(filename)
+        return {"source": site.name, "file": str(filename), "count": len(data)}
+
+    _run_cli(as_json, run)
+
+
+@export_group.command("products")
+@click.option("-s", "--source", required=True, help="Source site name, ID or domain.")
+@click.option("-o", "--output", default=None,
+              help="Output file (default: <site>_products.json).")
+@click.option("--json", "as_json", is_flag=True, help="Print machine-readable JSON.")
+def cli_export_products(source, output, as_json):
+    """Export products from a site to a JSON file."""
+    def run():
+        from sites_db import resolve_site
+        site = resolve_site(source)
+        filename = output or f"{site.name}_products.json"
+        data = ProductSync(site).export_products(filename)
+        return {"source": site.name, "file": str(filename),
+                "count": len(data) if isinstance(data, list) else None}
+
+    _run_cli(as_json, run)
+
+
+if __name__ == '__main__':
+    if len(sys.argv) == 1:
+        try:
+            main_menu()
+        except KeyboardInterrupt:
+            console.print("\n[yellow]Goodbye![/yellow]")
+    else:
+        cli(prog_name="woo_sync.py")
