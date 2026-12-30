@@ -1,11 +1,29 @@
 """
 WooCommerce API client for interacting with WooCommerce sites.
 """
-from typing import Union
+import time
+import uuid
+from typing import Dict, List, Optional, Union
 
 from woocommerce import API
 
 from sites_db import Site, SitesDB, resolve_site
+
+DEFAULT_PER_PAGE = 20
+
+
+def _read_batch(response, label: str) -> Optional[List[dict]]:
+    """Return the JSON list payload, or None for an empty 200 body."""
+    text = (response.text or "").strip() if response is not None else ""
+    if not text:
+        return None
+    try:
+        data = response.json()
+    except ValueError:
+        raise Exception(f"Invalid JSON from {label}: {text[:200]}")
+    if not isinstance(data, list):
+        raise Exception(f"Unexpected response from {label}: {text[:200]}")
+    return data
 
 
 class WooCommerceClient:
@@ -34,7 +52,7 @@ class WooCommerceClient:
             timeout=30
         )
 
-    def get_categories(self, per_page=100, page=1):
+    def get_categories(self, per_page=DEFAULT_PER_PAGE, page=1):
         """
         Get product categories from WooCommerce.
         
@@ -51,11 +69,11 @@ class WooCommerceClient:
         })
         
         if response.status_code == 200:
-            return response.json()
+            return _read_batch(response, "products/categories") or []
         else:
             raise Exception(f"Failed to get categories: {response.status_code} - {response.text}")
     
-    def get_all_categories(self):
+    def get_all_categories(self, per_page=DEFAULT_PER_PAGE):
         """
         Get all product categories with pagination.
         
@@ -66,14 +84,14 @@ class WooCommerceClient:
         page = 1
         
         while True:
-            categories = self.get_categories(page=page)
+            categories = self.get_categories(per_page=per_page, page=page)
             if not categories:
                 break
                 
             all_categories.extend(categories)
             
             # Check if we got fewer items than requested (end of data)
-            if len(categories) < 100:
+            if len(categories) < per_page:
                 break
                 
             page += 1
@@ -132,7 +150,7 @@ class WooCommerceClient:
         else:
             raise Exception(f"Failed to delete category: {response.status_code} - {response.text}")
     
-    def get_brands(self, per_page=100, page=1):
+    def get_brands(self, per_page=DEFAULT_PER_PAGE, page=1):
         """
         Get product brands (requires Product Brands feature).
         
@@ -146,11 +164,11 @@ class WooCommerceClient:
         response = self.api.get("products/brands", params={"per_page": per_page, "page": page})
         
         if response.status_code == 200:
-            return response.json()
+            return _read_batch(response, "products/brands") or []
         else:
             raise Exception(f"Failed to get brands: {response.status_code} - {response.text}")
     
-    def get_all_brands(self):
+    def get_all_brands(self, per_page=DEFAULT_PER_PAGE):
         """
         Get all product brands with pagination.
         
@@ -162,7 +180,7 @@ class WooCommerceClient:
         
         while True:
             try:
-                brands = self.get_brands(page=page)
+                brands = self.get_brands(per_page=per_page, page=page)
             except Exception:
                 # Brands feature not enabled on this site
                 return []
@@ -172,14 +190,14 @@ class WooCommerceClient:
                 
             all_brands.extend(brands)
             
-            if len(brands) < 100:
+            if len(brands) < per_page:
                 break
                 
             page += 1
         
         return all_brands
     
-    def get_products(self, per_page=100, page=1, **filters):
+    def get_products(self, per_page=DEFAULT_PER_PAGE, page=1, **filters):
         """
         Get products from WooCommerce.
         
@@ -196,7 +214,7 @@ class WooCommerceClient:
         response = self.api.get("products", params=params)
         
         if response.status_code == 200:
-            return response.json()
+            return _read_batch(response, "products") or []
         else:
             raise Exception(f"Failed to get products: {response.status_code} - {response.text}")
     
@@ -215,7 +233,7 @@ class WooCommerceClient:
         page = 1
         params = {"status": status}
         params.update(filters)
-        page_size = int(params.get("per_page", 100))
+        page_size = int(params.get("per_page", DEFAULT_PER_PAGE))
         
         while True:
             products = self.get_products(page=page, **params)
@@ -232,6 +250,53 @@ class WooCommerceClient:
             page += 1
         
         return all_products
+
+    def fetch_all(self, endpoint, extra: Optional[Dict] = None,
+                  per_page: int = DEFAULT_PER_PAGE, retries: int = 3) -> List[dict]:
+        """Fetch every page of a WooCommerce collection endpoint.
+
+        Some hosts reply with HTTP 200 and an empty body when ``per_page`` is
+        too large. When that happens on the first page, retry with progressively
+        smaller page sizes before giving up. An empty body on later pages is
+        treated as the end of the collection.
+        """
+        items: List[dict] = []
+        page = 1
+        page_size = int(per_page)
+        while True:
+            params = {"per_page": page_size, "page": page, "orderby": "id",
+                      "order": "asc", "_cb": uuid.uuid4().hex}
+            if extra:
+                params.update(extra)
+            response = None
+            for attempt in range(retries):
+                try:
+                    response = self.api.get(endpoint, params=params)
+                    break
+                except Exception as exc:
+                    if attempt == retries - 1:
+                        raise Exception(f"GET {endpoint} failed after retries: {exc}")
+                    time.sleep(2 * (attempt + 1))
+            if response.status_code != 200:
+                raise Exception(
+                    f"GET {endpoint} failed: {response.status_code} {response.text[:200]}"
+                )
+            batch = _read_batch(response, f"GET {endpoint}")
+            if batch is None:
+                if page > 1:
+                    break
+                smaller = [size for size in (10, 5, 1) if size < page_size]
+                if smaller:
+                    page_size = smaller[0]
+                    continue
+                raise Exception(f"GET {endpoint} returned an empty body on page 1")
+            if not batch:
+                break
+            items.extend(batch)
+            if len(batch) < page_size:
+                break
+            page += 1
+        return items
 
     @staticmethod
     def _meta_data_is_malformed(products):

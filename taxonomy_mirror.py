@@ -65,31 +65,10 @@ class TaxonomyMirror:
     # ------------------------------------------------------------------
     @staticmethod
     def _fetch(client: WooCommerceClient, endpoint: str, extra: Optional[Dict] = None) -> List[Dict]:
-        items, page = [], 1
-        while True:
-            params = {"per_page": 100, "page": page, "orderby": "id", "order": "asc",
-                      "_cb": uuid.uuid4().hex}
-            if extra:
-                params.update(extra)
-            response = None
-            for attempt in range(3):
-                try:
-                    response = client.api.get(endpoint, params=params)
-                    break
-                except Exception as exc:
-                    if attempt == 2:
-                        raise MirrorError(f"GET {endpoint} failed after retries: {exc}")
-                    time.sleep(2 * (attempt + 1))
-            if response.status_code != 200:
-                raise MirrorError(f"GET {endpoint} failed: {response.status_code} {response.text[:200]}")
-            batch = response.json()
-            if not batch:
-                break
-            items.extend(batch)
-            if len(batch) < 100:
-                break
-            page += 1
-        return items
+        try:
+            return client.fetch_all(endpoint, extra)
+        except Exception as exc:
+            raise MirrorError(str(exc)) from exc
 
     def _load_legacy(self) -> Dict[int, Dict]:
         """Load the pre-change source export (used to find each category's old identity)."""
